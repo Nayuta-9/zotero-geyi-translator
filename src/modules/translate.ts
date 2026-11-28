@@ -8,6 +8,12 @@ import { accountLabel } from "./accountNotice"
 import { isLoggedIn, showLoginFailure, startLogin } from "./auth"
 import { getGlossaries } from "./glossary"
 import { refreshTaskPane } from "./taskPane"
+import {
+  assessResultGaps,
+  describeResultGaps,
+  hasListedGaps,
+  type ResultGaps,
+} from "./resultGaps"
 import { emitTelemetry } from "./telemetry"
 import {
   getAccountSnapshot,
@@ -479,6 +485,37 @@ function closeSubmitProgress(pw: any): void {
   })
 }
 
+// An incomplete result gets a popup that names its gaps even while Zotero has
+// focus, when the system notification stays silent. It closes on click or
+// after RESULT_NOTICE_CLOSE_MS; the close is forced the same way as the submit
+// popup's, because Zotero drops a close timer started before the window loads
+// and cancels one on mouse-over.
+const RESULT_NOTICE_CLOSE_MS = 15000
+
+function showResultNotice(headline: string, details: string[]): void {
+  try {
+    const popup = new (ztk().ProgressWindow)(config.addonName, {
+      closeOnClick: true,
+      closeTime: -1,
+    })
+    popup.createLine({
+      text: headline,
+      icon: `chrome://${config.addonRef}/content/icons/icon.svg`,
+    })
+    if (details.length) popup.addDescription(details.join(" "))
+    popup.show()
+    void Zotero.Promise.delay(RESULT_NOTICE_CLOSE_MS).then(() => {
+      try {
+        popup.close()
+      } catch {
+        /* closed by a click / window destroyed */
+      }
+    })
+  } catch {
+    /* the item pane, the task note and the tag still carry the notice */
+  }
+}
+
 function updateProgressWindow(pw: any, task: TrackedTask): void {
   if (task.progress !== null) {
     pw?.changeLine?.({ progress: Math.max(20, Math.min(95, task.progress)) })
@@ -500,14 +537,23 @@ async function handleJob(job: Job, win?: Window, pw?: any): Promise<boolean> {
 
   if (job.status === "succeeded") {
     try {
-      await finalizeTrackedTask(job.id)
+      // Only the call that attached the result announces it, so a task that
+      // another call is finalizing, or that is already attached, is not
+      // announced twice.
+      const attached = await finalizeTrackedTask(job.id)
+      const gaps = getTrackedTask(job.id)?.gaps
+      const done = gaps
+        ? getString("notify-done-incomplete", { name: task.originalName })
+        : getString("notify-done", { name: task.originalName })
       pw?.changeLine?.({
-        text: getString("notify-done", { name: task.originalName }),
+        text: done,
         type: "success",
         progress: 100,
       })
-      if (getPref<boolean>("notifyOnComplete") !== false) {
-        notify(win || mainWindow(), getString("notify-done", { name: task.originalName }))
+      if (attached && getPref<boolean>("notifyOnComplete") !== false) {
+        const details = gaps ? describeResultGaps(gaps, getString) : []
+        if (gaps) showResultNotice(done, details)
+        notify(win || mainWindow(), [done, ...details].join("\n"))
       }
     } catch (error: any) {
       const latest = getTrackedTask(job.id)
@@ -625,15 +671,24 @@ export async function resumeTrackedTasks(): Promise<void> {
 
 // ── 回填 / 命名 / note ───────────────────────────────────────────────────────
 
-function selectOutputs(outputs: OutputItem[], options: TranslateOptions): OutputItem[] {
-  const requested = options.outputFormats?.length
+function requestedFormats(options: TranslateOptions): string[] {
+  return options.outputFormats?.length
     ? options.outputFormats
     : options.bilingual
       ? ["pdf_bilingual"]
       : ["pdf"]
+}
+
+function selectOutputs(outputs: OutputItem[], options: TranslateOptions): OutputItem[] {
+  const requested = requestedFormats(options)
   const selected = outputs.filter((output) => requested.includes(output.format))
   return selected.length ? selected : outputs.slice(0, 1)
 }
+
+// Marks every attachment of a result with a named gap, so the gap stays
+// visible in the library after the task leaves the item pane. A verdict whose
+// details are unknown gets the notice but not the tag.
+const INCOMPLETE_TAG = "格译-不完整"
 
 async function downloadOutput(jobId: string, format: string): Promise<Uint8Array> {
   const download = await api.getDownloadUrl(jobId, format)
@@ -664,6 +719,7 @@ async function importOutput(
   task: TrackedTask,
   source: Zotero.Item,
   output: OutputItem,
+  incomplete: boolean,
 ): Promise<string> {
   const bytes = await downloadOutput(task.jobId, output.format)
   const baseName = outputBaseName(task.originalName, output.format, task.options.targetLanguage)
@@ -690,6 +746,7 @@ async function importOutput(
     const attachment = await Zotero.Attachments.importFromFile(importOptions)
     attachment.addTag("格译-译文")
     attachment.addTag(pipelineTag(task.options.layoutMode))
+    if (incomplete) attachment.addTag(INCOMPLETE_TAG)
     await attachment.saveTx()
     return attachment.key
   } finally {
@@ -711,6 +768,14 @@ function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;")
 }
 
+function gapsNoteHtml(gaps: ResultGaps | undefined): string {
+  if (!gaps) return ""
+  const items = describeResultGaps(gaps, getString)
+    .map((line) => `<li>${escapeHtml(line)}</li>`)
+    .join("")
+  return `<p><strong>${escapeHtml(getString("note-incomplete"))}</strong></p><ul>${items}</ul>`
+}
+
 async function createTaskNote(task: TrackedTask, source: Zotero.Item): Promise<string | undefined> {
   if (getPref<boolean>("autoNote") === false || !source.parentItemID) return undefined
   const note = new Zotero.Item("note")
@@ -724,16 +789,18 @@ async function createTaskNote(task: TrackedTask, source: Zotero.Item): Promise<s
     `<h2>${escapeHtml(task.originalName)}</h2>` +
       `<p>${escapeHtml(getString("note-pipeline"))}: ${escapeHtml(pipeline)}</p>` +
       `<p>${escapeHtml(getString("note-task-id"))}: ${escapeHtml(task.jobId)}</p>` +
-      `<p>${escapeHtml(getString("note-created-at"))}: ${escapeHtml(new Date().toLocaleString())}</p>`,
+      `<p>${escapeHtml(getString("note-created-at"))}: ${escapeHtml(new Date().toLocaleString())}</p>` +
+      gapsNoteHtml(task.gaps),
   )
   await note.saveTx()
   return note.key
 }
 
-async function finalizeTrackedTask(jobId: string): Promise<void> {
-  if (finalizingJobs.has(jobId)) return
+/** Imports the outputs of a succeeded task; true when this call attached them. */
+async function finalizeTrackedTask(jobId: string): Promise<boolean> {
+  if (finalizingJobs.has(jobId)) return false
   const initial = getTrackedTask(jobId)
-  if (!initial || initial.attachedAt) return
+  if (!initial || initial.attachedAt) return false
   finalizingJobs.add(jobId)
   try {
     const source = await getItemByKey(initial.sourceLibraryID, initial.sourceAttachmentKey)
@@ -743,9 +810,19 @@ async function finalizeTrackedTask(jobId: string): Promise<void> {
     if (!selected.length) throw new Error(getString("output-missing"))
 
     let task = getTrackedTask(jobId) || initial
+    const gaps = assessResultGaps({
+      result: task.result,
+      outputs: result.outputs,
+      skipped: Array.isArray(result.skipped) ? result.skipped : [],
+      requested: requestedFormats(task.options),
+      imported: selected.map((output) => output.format),
+    })
+    task = { ...task, gaps }
+    if (!gaps) delete task.gaps
+    upsertTrackedTask(task)
     for (const output of selected) {
       if (task.attachedOutputs.some((item) => item.format === output.format)) continue
-      const itemKey = await importOutput(task, source, output)
+      const itemKey = await importOutput(task, source, output, hasListedGaps(gaps))
       task = {
         ...task,
         attachError: undefined,
@@ -777,6 +854,7 @@ async function finalizeTrackedTask(jobId: string): Promise<void> {
     }
     upsertTrackedTask(task)
     refreshTaskPane()
+    return true
   } finally {
     finalizingJobs.delete(jobId)
   }
