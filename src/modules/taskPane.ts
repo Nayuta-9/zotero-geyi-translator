@@ -1,5 +1,6 @@
 import { config } from "../utils/config"
 import { getString } from "../utils/locale"
+import { describeResultGaps } from "./resultGaps"
 import { isActiveStatus, loadTrackedTasks, type TrackedTask } from "./taskState"
 
 const PANE_ID = `${config.addonRef}-tasks`
@@ -25,7 +26,9 @@ function el<K extends keyof HTMLElementTagNameMap>(
 }
 
 function statusLabel(task: TrackedTask): string {
-  if (task.attachedAt) return getString("task-status-attached")
+  if (task.attachedAt) {
+    return getString(task.gaps ? "task-status-attached-incomplete" : "task-status-attached")
+  }
   if (task.status === "succeeded" && task.attachError) {
     return getString("task-status-attach-failed")
   }
@@ -52,6 +55,16 @@ function renderTask(body: HTMLDivElement, task: TrackedTask): void {
     if (task.progress !== null) progress.value = task.progress
     progress.style.width = "100%"
     card.append(progress)
+  }
+
+  if (task.gaps) {
+    const warning = el(doc, "ul")
+    warning.style.cssText =
+      "margin:0;padding-inline-start:16px;color:var(--color-orange-70,#b54708);overflow-wrap:anywhere;"
+    for (const line of describeResultGaps(task.gaps, getString)) {
+      warning.append(el(doc, "li", line))
+    }
+    card.append(warning)
   }
 
   if (task.error || task.attachError) {

@@ -1,5 +1,12 @@
 import { getPref, setPref } from "../utils/prefs"
 import type { Job, TranslateOptions } from "../utils/api"
+import {
+  readJobResult,
+  sanitizeJobResult,
+  sanitizeResultGaps,
+  type JobResult,
+  type ResultGaps,
+} from "./resultGaps"
 
 const TASKS_PREF = "trackedTasks"
 const MAX_TRACKED_TASKS = 50
@@ -29,6 +36,10 @@ export interface TrackedTask {
   attachError?: string
   attachedOutputs: AttachedOutput[]
   noteItemKey?: string
+  /** Result fields of the succeeded job; absent when the backend sent none. */
+  result?: JobResult
+  /** Gaps of the imported files, set when they were imported; absent when none are known. */
+  gaps?: ResultGaps
 }
 
 function isTrackedTask(value: unknown): value is TrackedTask {
@@ -46,8 +57,9 @@ function isTrackedTask(value: unknown): value is TrackedTask {
 }
 
 function normalizeTask(task: TrackedTask): TrackedTask {
-  return {
-    ...task,
+  const { result, gaps, ...rest } = task
+  const normalized: TrackedTask = {
+    ...rest,
     duplicateChoice: task.duplicateChoice === "overwrite" ? "overwrite" : "version",
     overwriteItemKeys: Array.isArray(task.overwriteItemKeys)
       ? task.overwriteItemKeys.filter((key): key is string => typeof key === "string")
@@ -61,6 +73,11 @@ function normalizeTask(task: TrackedTask): TrackedTask {
         )
       : [],
   }
+  const storedResult = sanitizeJobResult(result)
+  if (storedResult) normalized.result = storedResult
+  const storedGaps = sanitizeResultGaps(gaps)
+  if (storedGaps) normalized.gaps = storedGaps
+  return normalized
 }
 
 export function loadTrackedTasks(): TrackedTask[] {
@@ -114,6 +131,13 @@ export function updateTrackedJob(job: Job): TrackedTask | undefined {
       job.status === "succeeded" || job.status === "failed" || job.status === "canceled"
         ? job.completed_at || task.completedAt || new Date().toISOString()
         : task.completedAt,
+  }
+  // The latest succeeded job decides the result; one without result fields,
+  // as an older backend sends, leaves it unknown.
+  if (job.status === "succeeded") {
+    const result = readJobResult(job)
+    if (result) next.result = result
+    else delete next.result
   }
   upsertTrackedTask(next)
   return next

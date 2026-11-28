@@ -7,6 +7,7 @@ import {
   outputBaseName,
   saveTrackedTasks,
   type TrackedTask,
+  updateTrackedJob,
 } from "./taskState"
 
 const prefs = new Map<string, string | number | boolean>()
@@ -101,5 +102,86 @@ describe("GEYI-329 tracked task persistence", () => {
   it("rejects malformed persisted data", () => {
     prefs.set("extensions.zotero.geyi.trackedTasks", "not-json")
     expect(loadTrackedTasks()).toEqual([])
+  })
+})
+
+describe("result completeness kept on the tracked task", () => {
+  const task = (overrides: Partial<TrackedTask> = {}): TrackedTask => ({
+    jobId: "job-1",
+    sourceLibraryID: 1,
+    sourceAttachmentKey: "source",
+    originalName: "paper",
+    options: { targetLanguage: "zh-CN", layoutMode: "reflow", precisionMode: "high" },
+    duplicateChoice: "version",
+    overwriteItemKeys: [],
+    status: "processing",
+    progress: 50,
+    error: null,
+    submittedAt: "2026-11-10T01:00:00.000Z",
+    attachedOutputs: [],
+    ...overrides,
+  })
+
+  it("stores the result fields of a succeeded job", () => {
+    saveTrackedTasks([task()])
+    updateTrackedJob({
+      id: "job-1",
+      status: "succeeded",
+      progress: 100,
+      page_count: 3,
+      filename: "paper.pdf",
+      error: null,
+      result_status: "partial",
+      failed_paragraphs: 2,
+      missing_formats: [],
+      incomplete_formats: [],
+      low_coverage_pages: null,
+    })
+    expect(loadTrackedTasks()[0].result).toEqual({
+      status: "partial",
+      failedParagraphs: 2,
+      missingFormats: [],
+      incompleteFormats: [],
+    })
+  })
+
+  it("keeps a task from an older backend without a result", () => {
+    saveTrackedTasks([task()])
+    updateTrackedJob({
+      id: "job-1",
+      status: "succeeded",
+      progress: 100,
+      page_count: 3,
+      filename: "paper.pdf",
+      error: null,
+    })
+    const [stored] = loadTrackedTasks()
+    expect(stored.status).toBe("succeeded")
+    expect(stored.result).toBeUndefined()
+    expect(stored.gaps).toBeUndefined()
+  })
+
+  it("restores stored gaps and drops unreadable ones", () => {
+    saveTrackedTasks([
+      task({
+        jobId: "kept",
+        gaps: {
+          failedParagraphs: 1,
+          lowCoveragePages: [],
+          incompleteFormats: [],
+          missingFormats: [],
+          unexplained: null,
+        },
+      }),
+      task({
+        jobId: "dropped",
+        submittedAt: "2026-11-10T00:00:00.000Z",
+        gaps: "broken" as unknown as TrackedTask["gaps"],
+      }),
+    ])
+    const [kept, dropped] = loadTrackedTasks()
+    expect(kept.gaps?.failedParagraphs).toBe(1)
+    expect(dropped.gaps).toBeUndefined()
+    expect("gaps" in dropped).toBe(false)
   })
 })

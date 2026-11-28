@@ -118,6 +118,74 @@ describe("终态与轮询韧性(GEYI-645 的连带面)", () => {
   })
 })
 
+describe("incomplete results are not imported silently", () => {
+  const finalize = SOURCE.slice(SOURCE.indexOf("async function finalizeTrackedTask("))
+
+  it("judges the result from the job and the skipped outputs before importing", () => {
+    const assess = finalize.indexOf("assessResultGaps(")
+    expect(assess).toBeGreaterThan(-1)
+    expect(finalize.slice(assess, assess + 400)).toContain("result.skipped")
+    expect(assess).toBeLessThan(finalize.indexOf("await importOutput("))
+  })
+
+  it("tags only the attachments of a result with a named gap", () => {
+    expect(finalize).toContain(
+      "importOutput(task, source, output, hasListedGaps(gaps))",
+    )
+    expect(SOURCE).toContain("if (incomplete) attachment.addTag(INCOMPLETE_TAG)")
+  })
+
+  it("announces the result only from the call that attached it", () => {
+    const okBranch = SOURCE.slice(
+      SOURCE.indexOf('if (job.status === "succeeded") {'),
+      SOURCE.lastIndexOf('if (job.status === "failed" || job.status === "canceled") {'),
+    )
+    expect(okBranch).toContain("const attached = await finalizeTrackedTask(job.id)")
+    expect(okBranch).toContain('if (attached && getPref<boolean>("notifyOnComplete") !== false)')
+    expect(SOURCE).toContain("async function finalizeTrackedTask(jobId: string): Promise<boolean>")
+  })
+
+  it("lists the gaps in a popup that shows even while Zotero has focus", () => {
+    const okBranch = SOURCE.slice(SOURCE.indexOf('if (job.status === "succeeded") {'))
+    const gate = okBranch.slice(0, okBranch.indexOf("} catch (error: any) {"))
+    expect(gate).toContain("announceResult(win || mainWindow(), done, gaps)")
+    const announce = SOURCE.slice(
+      SOURCE.indexOf("function announceResult("),
+      SOURCE.indexOf("function updateProgressWindow"),
+    )
+    expect(announce).toContain("describeResultGaps(gaps, getString)")
+    expect(announce).toContain("if (gaps) showResultNotice(done, details)")
+    // The system notification stays silent while Zotero has focus, so the
+    // gaps also go into its body for the unfocused case.
+    expect(announce).toContain('notify(win, [done, ...details].join("\\n"))')
+    const popup = SOURCE.slice(
+      SOURCE.indexOf("function showResultNotice("),
+      SOURCE.indexOf("function updateProgressWindow"),
+    )
+    expect(popup).toContain("closeOnClick: true")
+    // Forced close, as for the submit popup (GEYI-645): it must not linger.
+    expect(popup).toContain("Zotero.Promise.delay(RESULT_NOTICE_CLOSE_MS)")
+    expect(popup).toContain("popup.close()")
+  })
+
+  it("names the gaps after a manual re-import as well", () => {
+    const retry = SOURCE.slice(SOURCE.indexOf("export async function retryTrackedTask("))
+    const reimport = retry.slice(0, retry.indexOf("return\n  }"))
+    expect(reimport).toContain("const attached = await finalizeTrackedTask(jobId)")
+    expect(reimport).toContain(
+      'if (attached && gaps && getPref<boolean>("notifyOnComplete") !== false)',
+    )
+    expect(reimport).toContain('getString("notify-done-incomplete"')
+    expect(reimport).toContain("announceResult(")
+  })
+
+  it("names the gaps in the completion notice and the task note", () => {
+    const okBranch = SOURCE.slice(SOURCE.indexOf('if (job.status === "succeeded") {'))
+    expect(okBranch.slice(0, 600)).toContain('getString("notify-done-incomplete"')
+    expect(SOURCE).toContain("gapsNoteHtml(task.gaps)")
+  })
+})
+
 // ---------------------------------------------------------------------------
 // 图标深色主题(同属观感,本票附带)
 // ---------------------------------------------------------------------------
@@ -173,6 +241,10 @@ describe("自证前提", () => {
       "function startPolling(",
       "async function handleJob(",
       "upsertTrackedTask(task)",
+      "function showResultNotice(",
+      "function announceResult(",
+      "export async function retryTrackedTask(",
+      "async function finalizeTrackedTask(",
     ]) {
       expect(SOURCE).toContain(anchor)
     }

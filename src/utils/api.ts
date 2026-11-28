@@ -48,6 +48,13 @@ export interface Job {
   error: string | null
   created_at?: string | null
   completed_at?: string | null
+  // Result fields are sent only for a succeeded job and only by newer backends;
+  // an absent or null field means unknown (see modules/resultGaps).
+  result_status?: "usable" | "partial" | "unusable" | null
+  failed_paragraphs?: number | null
+  missing_formats?: string[] | null
+  incomplete_formats?: string[] | null
+  low_coverage_pages?: number[] | null
 }
 
 export interface JobList {
@@ -74,6 +81,17 @@ export interface GlossaryList {
 export interface OutputItem {
   format: string
   filename: string
+}
+
+/** A format that was not generated, or was generated incomplete; it may also be listed in outputs. */
+export interface SkippedOutput {
+  format: string
+  reason: string
+}
+
+export interface OutputList {
+  outputs: OutputItem[]
+  skipped?: SkippedOutput[]
 }
 
 export interface TranslateOptions {
@@ -218,7 +236,7 @@ export const api = {
     )
   },
 
-  async listOutputs(jobId: string): Promise<{ outputs: OutputItem[] }> {
+  async listOutputs(jobId: string): Promise<OutputList> {
     const { key, base } = requireCreds()
     return requestJSON("GET", `${base}/translations/${jobId}/outputs`, {
       headers: authHeaders(key),
