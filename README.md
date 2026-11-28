@@ -1,6 +1,6 @@
 # 格译 Geyi · Zotero 插件（zotero-geyi-translator）
 
-在 Zotero 7–9 里一键翻译文献，译文自动挂回原条目。由[格译 Geyi](https://www.geyi.net) 云端翻译，复用你在网页端的账号、积分与术语表。（Jira: GEYI-328～330）
+在 Zotero 7–10 里一键翻译文献，译文自动挂回原条目。由[格译 Geyi](https://www.geyi.net) 云端翻译，复用你在网页端的账号、积分与术语表。（Jira: GEYI-328～330）
 
 ## 功能
 
@@ -20,17 +20,19 @@
 - 网页端同意页 `/plugin/authorize`、设备管理「Open API」页、下载页 `/download`（GEYI-327）。
 - `/v1/translations` 列表按用户聚合，可能含网页端任务；插件只显示本地持久化过的 job id，避免混入非插件任务。
 - 0.11.3 起插件读取作业的结果字段（`result_status`、`failed_paragraphs`、`missing_formats`、`incomplete_formats`、`low_coverage_pages`，GEYI-1184）和 `/outputs` 的 `skipped`。字段缺失或为 null 一律按「未知」处理，所以旧后端照常可用，只是只能凭 `skipped` 提示；不需要先上线后端。
+- 0.11.3 起插件只连一个 API 域名 `www.geyi.net`：授权流、作废密钥、埋点走 `https://www.geyi.net/api/v1`，开放 API 走 `https://www.geyi.net/v1`（与网页端开发者文档同一地址，GEYI-1291）。0.11.2 及以前写死的 `translator-backend-78085454326.asia-southeast1.run.app` 已随旧 Cloud Run 服务下线（所有路径返回 Google 404），这些版本既登录不了也调不通 API，只能靠 Zotero 按 `update.json` 自动升级到新版本恢复；升级后已保存的旧 API 地址会自动改成 `www.geyi.net/v1`，原密钥继续使用，不必重新登录。下载链接、上传签名地址由后端下发，不在插件配置里（目前分别在 `backend.geyi.net` 与 Google Cloud Storage）。
+- Zotero 10 去掉了 `Zotero.CookieSandbox`；插件在没有它时改为直接发送 `User-Agent` 请求头，Zotero 7–9 行为不变。
 
 ## 开发
 
 ```bash
 npm install
-npm start      # 启动 Zotero 并热重载(需本机装 Zotero 7–9 之一 + 配置 .env 的 Zotero 路径)
+npm start      # 启动 Zotero 并热重载(需本机装 Zotero 7–10 之一 + 配置 .env 的 Zotero 路径)
 npm test       # Vitest 单测
 npm run build  # tsc 类型检查 + 打包 build/*.xpi + 生成 update.json
 ```
 
-技术栈：TypeScript + [zotero-plugin-scaffold](https://github.com/northword/zotero-plugin-scaffold) + [zotero-plugin-toolkit](https://github.com/windingwind/zotero-plugin-toolkit)，支持 Zotero 7–9（`addon/manifest.json` 的 `strict_min_version` / `strict_max_version`）。
+技术栈：TypeScript + [zotero-plugin-scaffold](https://github.com/northword/zotero-plugin-scaffold) + [zotero-plugin-toolkit](https://github.com/windingwind/zotero-plugin-toolkit)，支持 Zotero 7–10（`addon/manifest.json` 的 `strict_min_version` / `strict_max_version`）。
 
 ## 发布
 

@@ -86,13 +86,13 @@ For formal desk study, archival preservation, and physical printing:
 
 ---
 
-## 5. Zotero 7–9 Desktop Integration via `zotero-geyi-translator`
+## 5. Zotero 7–10 Desktop Integration via `zotero-geyi-translator`
 
 The open-source **`zotero-geyi-translator`** extension provides the desktop interface connecting institutional Zotero libraries directly with the cloud monograph translation pipeline:
 
 ### 5.1 Long-Running Asynchronous Job Synchronization
 - **Asynchronous Queue Management**: Because a 500-page monograph involves comprehensive parsing and typesetting, processing runs asynchronously in the cloud. Researchers submit the book directly from their Zotero desktop client and can close their laptop or continue literature research without interruption.
-- **Status Polling & State Reconciliation**: The Zotero plugin polls task status via lightweight TLS heartbeats. When translation is finalized, the plugin automatically retrieves the completed monograph in the selected format (Bilingual PDF, Monolingual PDF, or EPUB) and attaches it to the parent Zotero metadata record ([Zotero 7–9 Translator Extension](https://www.geyi.net/zotero-plugin)).
+- **Status Polling & State Reconciliation**: The Zotero plugin polls task status via lightweight TLS heartbeats. When translation is finalized, the plugin automatically retrieves the completed monograph in the selected format (Bilingual PDF, Monolingual PDF, or EPUB) and attaches it to the parent Zotero metadata record ([Zotero 7–10 Translator Extension](https://www.geyi.net/zotero-plugin)).
 - **Zero Local CPU Overload**: Heavy OCR processing, neural machine translation, and LaTeX compilation execute entirely on server infrastructure, preventing desktop battery drain and fan noise.
 
 ### 5.2 Enterprise Security & Ephemeral Storage

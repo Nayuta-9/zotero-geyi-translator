@@ -156,10 +156,26 @@ export function showLoginFailure(win: Window, error: unknown): void {
   }
 }
 
+const URL_HOST_RE = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/i
+
+/**
+ * The API base to use in place of `base`: defaultApiBase when `base` is on a
+ * host earlier plugin versions used and that no longer serves the API,
+ * otherwise `base` unchanged.
+ */
+export function currentApiBase(base: string): string {
+  const host = URL_HOST_RE.exec(base.trim())?.[1]?.toLowerCase()
+  const retired: readonly string[] = config.retiredApiHosts
+  return host && retired.includes(host) ? config.defaultApiBase : base
+}
+
 export function getCredentials(): { key: string; base: string } | null {
   const enc = getPref<string>("apiKeyEnc")
-  const base = getPref<string>("apiBaseUrl")
-  if (!enc || !base) return null
+  const stored = getPref<string>("apiBaseUrl")
+  if (!enc || !stored) return null
+  const base = currentApiBase(stored)
+  // Moves a sign-in from an earlier version to the current API host once.
+  if (base !== stored) setPref("apiBaseUrl", base)
   try {
     return { key: decodeKey(enc), base }
   } catch {
@@ -226,7 +242,10 @@ export async function codeChallengeFor(verifier: string): Promise<string> {
  * malformed or empty after that is left out.
  */
 export function issuedKeyFrom(data: any): IssuedKey {
-  const issued: IssuedKey = { key: String(data.api_key), base: String(data.api_base_url) }
+  const issued: IssuedKey = {
+    key: String(data.api_key),
+    base: currentApiBase(String(data.api_base_url)),
+  }
   const email = data.account_email
   if (typeof email === "string") {
     const visible = email.replace(INVISIBLE_CHARS_RE, "").trim()

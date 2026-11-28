@@ -18,16 +18,21 @@ export const config = {
   userAgent: `GeyiZoteroPlugin/${version}`,
   prefsPrefix: "extensions.zotero.geyi",
 
-  // 网页端根域(下载页/控制台/授权同意页)。www.geyi.net 只有前端 nginx(SPA),
-  // /api 与 /v1 不路由到后端 —— 故这些网页 URL 走 webBase,而 API 调用必须直连后端。
+  // 网页端根域(下载页/控制台/授权同意页)。
   webBase: "https://www.geyi.net",
-  // 授权流后端(GEYI-326 的 /api/v1/plugin/authorize/*)。**必须是后端本身**,不能用
-  // www.geyi.net(那是前端,/api/v1 会被 SPA 兜底成 HTML → JSON.parse 失败即"登录失败")。
-  // 当前直连后端 Cloud Run(与前端 .env.production 的 VITE_API_URL 同一后端);对外域名
-  // api.<域> 配好后改这里两行即可。
-  authApiBase: "https://translator-backend-78085454326.asia-southeast1.run.app/api/v1",
-  // /v1 调用兜底基址(正常由 confirm 回传 api_base_url;手动登录时用此)。
-  defaultApiBase: "https://translator-backend-78085454326.asia-southeast1.run.app/v1",
+  // GEYI-1291: the plugin talks to a single API origin, www.geyi.net, the same
+  // origin as the web pages and the public developer docs (www.geyi.net/v1).
+  // Its load balancer routes /api/v1/* (browser sign-in, key revocation,
+  // telemetry) and /v1/* (open API) to the backend. These bases must stay on
+  // the backend routes: anything else under www.geyi.net is the SPA, whose
+  // HTML fallback would fail JSON parsing and surface as a sign-in failure.
+  authApiBase: "https://www.geyi.net/api/v1",
+  // /v1 调用兜底基址(正常由 poll 回传 api_base_url;手动登录时用此)。
+  defaultApiBase: "https://www.geyi.net/v1",
+  // API hosts of earlier plugin versions that no longer serve the API. A
+  // stored or issued API base on one of them is moved to defaultApiBase, so a
+  // user who signed in with 0.11.2 or earlier keeps the key after updating.
+  retiredApiHosts: ["translator-backend-78085454326.asia-southeast1.run.app"],
   // 前端同意页(插件在系统浏览器打开的落点由后端 start 返回,这里仅作兜底展示)。
   authorizePage: "https://www.geyi.net/plugin/authorize",
   // 浏览器把 Key 回写的本机回调路径(与 GEYI-327 前端约定一致)。

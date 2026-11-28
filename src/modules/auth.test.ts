@@ -4,6 +4,7 @@ import { getString } from "../utils/locale"
 import {
   CONFIRMED_ACCOUNT_PREF,
   codeChallengeFor,
+  currentApiBase,
   createCodeVerifier,
   getCredentials,
   type IssuedKey,
@@ -571,7 +572,7 @@ describe("revokeIssuedKey", () => {
     expect(await revokeIssuedKey(issued)).toBe(true)
     expect(revokeCalls).toHaveLength(1)
     expect(revokeCalls[0].url).toBe(
-      "https://translator-backend-78085454326.asia-southeast1.run.app/api/v1/plugin/key/revoke",
+      "https://www.geyi.net/api/v1/plugin/key/revoke",
     )
     expect(revokeCalls[0].options).toMatchObject({ errorDelayMax: 0 })
   })
@@ -682,5 +683,37 @@ describe("login failure strings", () => {
     expect(getString("login-not-eligible")).toContain("Research plan")
     stubZotero({ locale: "zh-CN" })
     expect(getString("login-not-eligible")).toContain("研究级")
+  })
+})
+
+describe("one API host (GEYI-1291)", () => {
+  const RETIRED = "https://translator-backend-78085454326.asia-southeast1.run.app"
+
+  it("signs in through www.geyi.net", async () => {
+    pollReplies = [ready({ email: "owner@example.com", fingerprint: VICTIM_FINGERPRINT })]
+    await startLogin({ confirmAccount: () => true })
+    expect(startUrls[0]).toMatch(/^https:\/\/www\.geyi\.net\/api\/v1\/plugin\/authorize\/start/)
+    expect(pollUrls[0]).toMatch(/^https:\/\/www\.geyi\.net\/api\/v1\/plugin\/authorize\/poll/)
+  })
+
+  it("moves an API base on the retired host to the current one", () => {
+    expect(currentApiBase(`${RETIRED}/v1`)).toBe("https://www.geyi.net/v1")
+    expect(currentApiBase(`${RETIRED.toUpperCase().replace("HTTPS", "https")}/v1`)).toBe(
+      "https://www.geyi.net/v1",
+    )
+    expect(currentApiBase("https://api.example.test/v1")).toBe("https://api.example.test/v1")
+    expect(currentApiBase("not a url")).toBe("not a url")
+  })
+
+  it("keeps a sign-in from an earlier version and stores the moved base once", () => {
+    setCredentials("sk_from_0_11_2", `${RETIRED}/v1`)
+    expect(getCredentials()).toEqual({ key: "sk_from_0_11_2", base: "https://www.geyi.net/v1" })
+    expect(prefs.get("extensions.zotero.geyi.apiBaseUrl")).toBe("https://www.geyi.net/v1")
+  })
+
+  it("does not store an issued base on the retired host", () => {
+    expect(issuedKeyFrom({ ...ready(), api_base_url: `${RETIRED}/v1` }).base).toBe(
+      "https://www.geyi.net/v1",
+    )
   })
 })

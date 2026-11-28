@@ -29,3 +29,18 @@ describe("GEYI-330 plugin request identity", () => {
     expect(result.cookieSandbox).toBeTruthy()
   })
 })
+
+describe("Zotero 10 without CookieSandbox (GEYI-1291)", () => {
+  it("sends the plugin User-Agent as a header and no sandbox", () => {
+    vi.stubGlobal("Zotero", {})
+    const result = withPluginIdentity("https://example.test/v1/me", {
+      headers: { Authorization: "Bearer test" },
+    })
+    expect(result.headers).toEqual({
+      "User-Agent": config.userAgent,
+      "X-Geyi-Client": config.userAgent,
+      Authorization: "Bearer test",
+    })
+    expect("cookieSandbox" in result).toBe(false)
+  })
+})

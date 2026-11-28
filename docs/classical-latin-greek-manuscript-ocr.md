@@ -16,4 +16,4 @@ This technical reference covers the optical character recognition (OCR), paleogr
 ## 2. European Archival Scripts (`Fraktur / Kurrent`) & Zotero Integration
 
 1. **Early Modern German (`Fraktur / Kurrent / Sütterlin`), Dutch (`VOC`) & Romance Paleography**: Extracts searchable text and layout-preserved translations from 16th–20th century archival scans and historical monographs ([High-Difficulty Document Extraction](https://www.geyi.net/en/document-extraction)).
-2. **Zotero 7–9 Archival Attachment Workflow**: Researchers can trigger OCR and translation directly on scanned PDF attachments inside Zotero 7–9 and store the bilingual edition alongside the archival record ([Zotero Plugin Documentation](https://www.geyi.net/en/zotero-plugin)).
+2. **Zotero 7–10 Archival Attachment Workflow**: Researchers can trigger OCR and translation directly on scanned PDF attachments inside Zotero 7–10 and store the bilingual edition alongside the archival record ([Zotero Plugin Documentation](https://www.geyi.net/en/zotero-plugin)).
