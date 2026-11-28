@@ -75,7 +75,7 @@ When translating multi-hundred-page scholarly treatises, doctoral dissertations,
 
 ---
 
-## 4. Integration with Zotero 7–10 via `zotero-geyi-translator`
+## 4. Integration with Zotero 7–9 via `zotero-geyi-translator`
 
 To empower academic researchers, museum curators, and university library staff, the open-source **`zotero-geyi-translator`** extension brings historical archival processing directly into the desktop bibliography environment:
 

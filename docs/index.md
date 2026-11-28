@@ -1,6 +1,6 @@
 # Zotero Geyi Translator (`zotero-geyi-translator`) — Official Documentation
 
-**`zotero-geyi-translator`** is an open-source Zotero 7–10 extension (`AGPL-3.0-or-later`) that integrates layout-preserving academic PDF translation, LaTeX mathematical formula preservation, and historical archive OCR into your Zotero research library.
+**`zotero-geyi-translator`** is an open-source Zotero 7–9 extension (`AGPL-3.0-or-later`) that integrates layout-preserving academic PDF translation, LaTeX mathematical formula preservation, and historical archive OCR into your Zotero research library.
 
 - **Source Repository**: [github.com/Nayuta-9/zotero-geyi-translator](https://github.com/Nayuta-9/zotero-geyi-translator)
 - **Zotero Plugin Overview & `.xpi` Download**: [Geyi Zotero Plugin Overview](https://www.geyi.net/zotero-plugin)
@@ -10,7 +10,7 @@
 ## 1. Architecture & Core Workflow
 
 1. **Right-Click PDF Attachment Translation (`F3`)**
-   - Select any journal item or PDF attachment in Zotero 7–10 and click **"Translate with Geyi"**.
+   - Select any journal item or PDF attachment in Zotero 7–9 and click **"Translate with Geyi"**.
    - Supports two-column IEEE/ACM/Springer/Elsevier papers with inline and display `LaTeX` equations, cross-page tables, and footnotes via [Geyi Academic PDF Translation](https://www.geyi.net/en/translate/pdf).
    - Documents with $\ge 100$ pages (such as academic monographs and textbooks) are automatically routed to the asynchronous long-document pipeline ([Full-Book Translation](https://www.geyi.net/en/translate/book)) to maintain cross-chapter terminology consistency.
 
@@ -36,4 +36,4 @@ npm test                  # Run Vitest unit test suite
 npm run build             # Type-check with tsc and build build/*.xpi + update.json
 ```
 
-In Zotero 7–10, open **Tools → Plugins**, click the gear icon, and select **Install Plugin From File…** to load the `.xpi` package.
+In Zotero 7–9, open **Tools → Plugins**, click the gear icon, and select **Install Plugin From File…** to load the `.xpi` package.

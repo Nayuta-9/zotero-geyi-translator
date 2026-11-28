@@ -516,6 +516,13 @@ function showResultNotice(headline: string, details: string[]): void {
   }
 }
 
+/** Completion notice: the gap popup for an incomplete result, then the system notification. */
+function announceResult(win: Window | undefined, done: string, gaps: ResultGaps | undefined): void {
+  const details = gaps ? describeResultGaps(gaps, getString) : []
+  if (gaps) showResultNotice(done, details)
+  notify(win, [done, ...details].join("\n"))
+}
+
 function updateProgressWindow(pw: any, task: TrackedTask): void {
   if (task.progress !== null) {
     pw?.changeLine?.({ progress: Math.max(20, Math.min(95, task.progress)) })
@@ -551,9 +558,7 @@ async function handleJob(job: Job, win?: Window, pw?: any): Promise<boolean> {
         progress: 100,
       })
       if (attached && getPref<boolean>("notifyOnComplete") !== false) {
-        const details = gaps ? describeResultGaps(gaps, getString) : []
-        if (gaps) showResultNotice(done, details)
-        notify(win || mainWindow(), [done, ...details].join("\n"))
+        announceResult(win || mainWindow(), done, gaps)
       }
     } catch (error: any) {
       const latest = getTrackedTask(job.id)
@@ -866,7 +871,17 @@ export async function retryTrackedTask(jobId: string): Promise<void> {
   const task = getTrackedTask(jobId)
   if (!task) return
   if (task.status === "succeeded" && !task.attachedAt) {
-    await finalizeTrackedTask(jobId)
+    // A manual re-import names the gaps of an incomplete result the same way
+    // as an automatic one.
+    const attached = await finalizeTrackedTask(jobId)
+    const gaps = getTrackedTask(jobId)?.gaps
+    if (attached && gaps && getPref<boolean>("notifyOnComplete") !== false) {
+      announceResult(
+        mainWindow(),
+        getString("notify-done-incomplete", { name: task.originalName }),
+        gaps,
+      )
+    }
     return
   }
   const source = await getItemByKey(task.sourceLibraryID, task.sourceAttachmentKey)

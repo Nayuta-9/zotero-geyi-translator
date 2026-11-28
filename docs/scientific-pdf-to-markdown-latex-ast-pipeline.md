@@ -2,7 +2,7 @@
 
 This document specifies the technical architecture and algorithmic pipeline utilized by **[Geyi.net — AI Academic Translation & Document Engineering Platform](https://www.geyi.net/en)** to convert dense academic PDFs into structured CommonMark / GitHub Flavored Markdown with fully preserved mathematical formulas, multi-column topologies, and vector tables.
 
-The specification also details how these capabilities integrate directly with the open-source **`zotero-geyi-translator`** extension for Zotero 7–10.
+The specification also details how these capabilities integrate directly with the open-source **`zotero-geyi-translator`** extension for Zotero 7–9.
 
 ---
 
@@ -36,7 +36,7 @@ For historical document archives and scanned research papers, this pipeline oper
 
 ---
 
-## 3. Zotero 7–10 Extension Integration Architecture
+## 3. Zotero 7–9 Extension Integration Architecture
 
 The **`zotero-geyi-translator`** plugin provides the client interface between local Zotero reference libraries and the cloud processing engine:
 

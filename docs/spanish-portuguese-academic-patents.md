@@ -1,4 +1,4 @@
-# Guía Técnica para Zotero 7–10 (Español y Português): Traducción de Artículos Científicos PDF con LaTeX, Patentes (`OEPM / EPO / WIPO`) y OCR de Archivos Históricos
+# Guía Técnica para Zotero 7–9 (Español y Português): Traducción de Artículos Científicos PDF con LaTeX, Patentes (`OEPM / EPO / WIPO`) y OCR de Archivos Históricos
 
 Esta guía documenta la arquitectura técnica y la integración del complemento de código abierto **`zotero-geyi-translator`** en Zotero 6, 7 y 8/9 para investigadores universitarios (CSIC, UNAM, CONICET, UBA, UCM, USP, UNICAMP), archivos históricos y equipos de propiedad industrial en España, América Latina, Portugal y Brasil.
 

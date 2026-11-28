@@ -148,11 +148,16 @@ describe("incomplete results are not imported silently", () => {
   it("lists the gaps in a popup that shows even while Zotero has focus", () => {
     const okBranch = SOURCE.slice(SOURCE.indexOf('if (job.status === "succeeded") {'))
     const gate = okBranch.slice(0, okBranch.indexOf("} catch (error: any) {"))
-    expect(gate).toContain("describeResultGaps(gaps, getString)")
-    expect(gate).toContain("if (gaps) showResultNotice(done, details)")
+    expect(gate).toContain("announceResult(win || mainWindow(), done, gaps)")
+    const announce = SOURCE.slice(
+      SOURCE.indexOf("function announceResult("),
+      SOURCE.indexOf("function updateProgressWindow"),
+    )
+    expect(announce).toContain("describeResultGaps(gaps, getString)")
+    expect(announce).toContain("if (gaps) showResultNotice(done, details)")
     // The system notification stays silent while Zotero has focus, so the
     // gaps also go into its body for the unfocused case.
-    expect(gate).toContain('notify(win || mainWindow(), [done, ...details].join("\\n"))')
+    expect(announce).toContain('notify(win, [done, ...details].join("\\n"))')
     const popup = SOURCE.slice(
       SOURCE.indexOf("function showResultNotice("),
       SOURCE.indexOf("function updateProgressWindow"),
@@ -161,6 +166,17 @@ describe("incomplete results are not imported silently", () => {
     // Forced close, as for the submit popup (GEYI-645): it must not linger.
     expect(popup).toContain("Zotero.Promise.delay(RESULT_NOTICE_CLOSE_MS)")
     expect(popup).toContain("popup.close()")
+  })
+
+  it("names the gaps after a manual re-import as well", () => {
+    const retry = SOURCE.slice(SOURCE.indexOf("export async function retryTrackedTask("))
+    const reimport = retry.slice(0, retry.indexOf("return\n  }"))
+    expect(reimport).toContain("const attached = await finalizeTrackedTask(jobId)")
+    expect(reimport).toContain(
+      'if (attached && gaps && getPref<boolean>("notifyOnComplete") !== false)',
+    )
+    expect(reimport).toContain('getString("notify-done-incomplete"')
+    expect(reimport).toContain("announceResult(")
   })
 
   it("names the gaps in the completion notice and the task note", () => {
@@ -226,6 +242,8 @@ describe("自证前提", () => {
       "async function handleJob(",
       "upsertTrackedTask(task)",
       "function showResultNotice(",
+      "function announceResult(",
+      "export async function retryTrackedTask(",
       "async function finalizeTrackedTask(",
     ]) {
       expect(SOURCE).toContain(anchor)

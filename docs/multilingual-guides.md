@@ -1,4 +1,4 @@
-# Configuring Zotero 7–10 Translation Pipelines, LaTeX Preservation & Terminology Glossaries
+# Configuring Zotero 7–9 Translation Pipelines, LaTeX Preservation & Terminology Glossaries
 
 This technical guide explains how `zotero-geyi-translator` handles multi-column academic PDF layouts, mathematical notation, and scanned historical documents across supported languages.
 

@@ -55,7 +55,7 @@ The output engine generates a synchronized dual-layer or side-by-side patent PDF
 
 ---
 
-## 4. Integration with Zotero 7–10 via `zotero-geyi-translator`
+## 4. Integration with Zotero 7–9 via `zotero-geyi-translator`
 
 To support patent attorneys, technology transfer offices (TTO), and university IP licensing teams, the open-source **`zotero-geyi-translator`** extension provides native desktop workflow integration:
 
