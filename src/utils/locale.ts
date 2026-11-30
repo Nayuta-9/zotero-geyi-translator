@@ -51,6 +51,9 @@ const EN: Dict = {
   "notify-failed": "Translation failed: {name}",
   "notify-done-incomplete": "Translation ready, but it may be incomplete: {name}",
   "progress-uploading": "Uploading…",
+  "upload-rejected": "Upload rejected (HTTP {status}).",
+  "proxy-upload-failed-http": "Proxied upload failed (HTTP {status}). Please retry.",
+  "proxy-upload-failed": "Proxied upload failed. Please retry.",
   "progress-translating": "Translating…",
   // GEYI-645: the popup closes right after this line — say where the progress
   // actually lives, otherwise its disappearance reads as "the job got cancelled".
@@ -171,7 +174,7 @@ const EN: Dict = {
   "pref-log-error": "Errors only",
   "pref-log-info": "Info",
   "pref-log-debug": "Debug",
-  "pref-upload-strategy": "Uploads use signed cloud URLs for compatibility with Zotero 7–10.",
+  "pref-upload-strategy": "Files are uploaded directly to cloud storage, or through Geyi’s server when direct upload is unavailable.",
   "pref-version": "Version {version}",
   "pref-account-detail": "Available credits: {available} · Held: {held} · Membership: {tier} · Glossary terms: {glossary}",
   "pref-membership-active": "Active",
@@ -225,6 +228,9 @@ const ZH: Dict = {
   "notify-failed": "翻译失败：{name}",
   "notify-done-incomplete": "翻译完成，但结果可能不完整：{name}",
   "progress-uploading": "上传中…",
+  "upload-rejected": "上传被拒绝（HTTP {status}）。",
+  "proxy-upload-failed-http": "转发上传失败（HTTP {status}）。请重试。",
+  "proxy-upload-failed": "转发上传失败。请重试。",
   "progress-translating": "翻译中…",
   // GEYI-645:这句一出浮窗就开始关,所以必须把「去哪儿看进度」说清楚,否则窗口
   // 一消失会被读成「任务没了」。
@@ -338,7 +344,7 @@ const ZH: Dict = {
   "pref-log-error": "仅错误",
   "pref-log-info": "常规",
   "pref-log-debug": "调试",
-  "pref-upload-strategy": "为兼容 Zotero 7–10，上传统一使用云端签名 URL。",
+  "pref-upload-strategy": "文件会直接上传至云存储。无法直传时，由格译服务器转发。",
   "pref-version": "版本 {version}",
   "pref-account-detail": "可用积分：{available} · 冻结：{held} · 会员：{tier} · 术语条目：{glossary}",
   "pref-membership-active": "有效",

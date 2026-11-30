@@ -1,5 +1,6 @@
 import { clearCredentials, getCredentials } from "../modules/auth"
 import { withPluginIdentity } from "./http"
+import { getString } from "./locale"
 
 // Credentials (api_key and api_base_url) come from encrypted prefs written by
 // the auth flow in modules/auth. Requests use Zotero.HTTP.request, which is
@@ -9,12 +10,15 @@ import { withPluginIdentity } from "./http"
 // chunked /uploads/{upload_id}/proxy routes when the backend suggests proxied
 // transfer or the direct upload fails.
 
-const UPLOAD_TIMEOUT_BASE_MS = 60_000
-const UPLOAD_TIMEOUT_BYTES_PER_SECOND = 512 * 1024
-const UPLOAD_TIMEOUT_MAX_MS = 15 * 60_000
+const GCS_UPLOAD_STALL_MS = 30_000
+const GCS_FINALIZE_STALL_MS = 120_000
+const PROXY_INIT_TIMEOUT_MS = 130_000
+const PROXY_CHUNK_TIMEOUT_BASE_MS = 60_000
+const PROXY_CHUNK_TIMEOUT_BYTES_PER_SECOND = 512 * 1024
+const PROXY_CHUNK_TIMEOUT_MAX_MS = 15 * 60_000
 const PROXY_CHUNK_QUANTUM = 256 * 1024
 const PROXY_CHUNK_MAX_BYTES = 30 * 1024 * 1024
-const PROXY_CHUNK_ATTEMPTS = 3
+const PROXY_CHUNK_RETRY_DELAYS_MS = [1_000, 3_000]
 
 export class ApiError extends Error {
   status: number
@@ -184,12 +188,12 @@ async function requestJSON(
       ...(opts.singleAttempt ? { successCodes: false, noCache: true, debug: false } : {}),
     }))
   } catch (e: any) {
-    if (isUploadCancelled(e)) throw e
-    const exhr: XMLHttpRequest | undefined = e?.xmlhttp ?? e?.xhr
+    if (opts.singleAttempt && isUploadCancelled(e)) throw e
+    const exhr: XMLHttpRequest | undefined = e?.xhr
     if (exhr) {
-      const { message, code } = parseErrorDetail(exhr.responseText)
+      const { message } = parseErrorDetail(exhr.responseText)
       if (exhr.status === 401) clearCredentials()
-      throw new ApiError(exhr.status, message || `HTTP ${exhr.status}`, code)
+      throw new ApiError(exhr.status, message || `HTTP ${exhr.status}`)
     }
     throw new ApiError(0, e?.message || "Network error")
   }
@@ -210,26 +214,54 @@ function isUploadCancelled(error: unknown): boolean {
     (typeof cancelled === "function" && error instanceof cancelled)
 }
 
-function uploadTimeout(bytes: number): number {
+function proxyChunkTimeout(bytes: number): number {
   return Math.min(
-    UPLOAD_TIMEOUT_BASE_MS + Math.ceil(bytes / UPLOAD_TIMEOUT_BYTES_PER_SECOND) * 1000,
-    UPLOAD_TIMEOUT_MAX_MS,
+    PROXY_CHUNK_TIMEOUT_BASE_MS + Math.ceil(bytes / PROXY_CHUNK_TIMEOUT_BYTES_PER_SECOND) * 1000,
+    PROXY_CHUNK_TIMEOUT_MAX_MS,
   )
 }
 
 async function tryDirectUpload(url: string, file: UploadFile): Promise<boolean> {
+  let stalled = false
+  let stopWatchdog: (() => void) | undefined
   try {
     const response = await Zotero.HTTP.request("PUT", url, withPluginIdentity(url, {
       headers: { "Content-Type": file.contentType },
       body: file.bytes,
-      timeout: uploadTimeout(file.bytes.length),
+      timeout: 0, // Disable Zotero's total timeout and watch for idle time instead.
       successCodes: false,
       debug: false,
+      requestObserver: (xhr: XMLHttpRequest) => {
+        // The plugin is loaded in a scope without window timers.
+        const { setTimeout, clearTimeout } = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs") as {
+          setTimeout: (callback: () => void, delay: number) => number
+          clearTimeout: (timer: number) => void
+        }
+        const abortStalledUpload = () => {
+          stalled = true
+          xhr.abort()
+        }
+        let loaded = 0
+        let timer = setTimeout(abortStalledUpload, GCS_UPLOAD_STALL_MS)
+        stopWatchdog = () => {
+          clearTimeout(timer)
+          xhr.upload.onprogress = null
+        }
+        xhr.upload.onprogress = (event) => {
+          if (event.loaded <= loaded) return
+          loaded = event.loaded
+          clearTimeout(timer)
+          const idleLimit = loaded >= file.bytes.length ? GCS_FINALIZE_STALL_MS : GCS_UPLOAD_STALL_MS
+          timer = setTimeout(abortStalledUpload, idleLimit)
+        }
+      },
     }))
-    return response.status >= 200 && response.status < 300
+    return !stalled && response.status >= 200 && response.status < 300
   } catch (error) {
-    if (isUploadCancelled(error)) throw error
+    if (!stalled && isUploadCancelled(error)) throw error
     return false
+  } finally {
+    stopWatchdog?.()
   }
 }
 
@@ -258,6 +290,7 @@ async function uploadProxySession(
     init = await requestJSON("POST", `${url}/init?${query}`, {
       headers,
       singleAttempt: true,
+      timeout: PROXY_INIT_TIMEOUT_MS,
     })
   } catch (error) {
     if (error instanceof ApiError && error.status === 409 && error.code === "upload_already_complete") return
@@ -307,7 +340,7 @@ async function uploadProxySession(
         },
         body,
         singleAttempt: true,
-        timeout: uploadTimeout(body.length),
+        timeout: proxyChunkTimeout(body.length),
       }))
       if (progress.done) return
       if (progress.committed === offset) throw new Error("Proxy upload stalled")
@@ -315,16 +348,22 @@ async function uploadProxySession(
       attempts = 0
     } catch (error) {
       if (stopProxyRetry(error)) throw error
-      attempts++
       try {
         const progress = await status()
         if (progress.done) return
-        offset = progress.committed
+        if (progress.committed > offset) {
+          offset = progress.committed
+          attempts = 0
+          continue
+        }
       } catch (statusError) {
         if (stopProxyRetry(statusError)) throw statusError
         // A failed status check leaves the last confirmed offset in place.
       }
-      if (attempts >= PROXY_CHUNK_ATTEMPTS && offset < total) throw error
+      const delay = PROXY_CHUNK_RETRY_DELAYS_MS[attempts]
+      if (delay === undefined) throw error
+      attempts++
+      await Zotero.Promise.delay(delay)
     }
   }
 
@@ -349,8 +388,10 @@ async function uploadViaProxy(
   } catch (error) {
     if (isUploadCancelled(error)) throw error
     const { status, code } = error instanceof ApiError ? error : { status: 0 }
-    const detail = status ? ` (HTTP ${status})` : ""
-    throw new ApiError(status, `Proxied upload failed${detail}. Please retry.`, code)
+    const messageKey = status >= 400 && status < 500
+      ? "upload-rejected"
+      : status ? "proxy-upload-failed-http" : "proxy-upload-failed"
+    throw new ApiError(status, getString(messageKey, { status }), code)
   }
 }
 
