@@ -363,16 +363,13 @@ function isTransientRelayError(error: unknown): boolean {
 
 async function readRelayStatus(
   requestStatus: (timeout: number) => Promise<RelayStatus>,
-  deadline = Infinity,
 ): Promise<RelayStatus> {
   for (let attempt = 0; ; attempt++) {
-    const remaining = deadline - Date.now()
-    if (remaining <= 0) throw new Error("Relay copy timed out")
     try {
-      return await requestStatus(Math.min(RELAY_API_TIMEOUT_MS, remaining))
+      return await requestStatus(RELAY_API_TIMEOUT_MS)
     } catch (error) {
       const delay = RELAY_STATUS_RETRY_DELAYS_MS[attempt]
-      if (!isTransientRelayError(error) || delay === undefined || delay >= deadline - Date.now()) throw error
+      if (!isTransientRelayError(error) || delay === undefined) throw error
       await Zotero.Promise.delay(delay)
     }
   }
@@ -574,12 +571,19 @@ async function waitForRelayCopy(url: string, headers: Record<string, string>): P
   const deadline = Date.now() + RELAY_COPY_TIMEOUT_MS
   for (let interval = 2_000; Date.now() < deadline; interval = Math.min(interval + 1_000, 5_000)) {
     await Zotero.Promise.delay(Math.min(interval, deadline - Date.now()))
-    if (Date.now() >= deadline) break
-    const status = await readRelayStatus((timeout) => requestJSON("GET", `${url}/status`, {
-      headers,
-      singleAttempt: true,
-      timeout,
-    }), deadline)
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    let status: RelayStatus
+    try {
+      status = await requestJSON("GET", `${url}/status`, {
+        headers,
+        singleAttempt: true,
+        timeout: Math.min(remaining, RELAY_API_TIMEOUT_MS),
+      })
+    } catch (error) {
+      if (isTransientRelayError(error)) continue
+      throw error
+    }
     if (status.status === "copied" && Date.now() < deadline) return
     if (status.status === "failed") throw new Error("Relay copy failed")
   }

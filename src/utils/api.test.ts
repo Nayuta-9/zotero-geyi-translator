@@ -743,14 +743,16 @@ describe("domestic relay uploads", () => {
     expectSubmission()
   })
 
-  it("falls back after three status retries during copy polling", async () => {
+  it("keeps polling after repeated 503s and submits with the original upload ID", async () => {
     mockUploadedRelayParts().mockResolvedValueOnce(reply({ status: "copying" }, 202))
     for (let attempt = 0; attempt < 4; attempt++) request.mockResolvedValueOnce(reply(null, 503))
-    mockProxyFallback()
+    request.mockResolvedValueOnce(reply({ status: "copied" })).mockResolvedValueOnce(reply(job))
 
     await finishUpload()
-    expect(requestedRoutes().slice(7, -fallbackRoutes.length)).toEqual(Array(4).fill(`GET ${relayUrl}/status`))
-    expectProxyFallback()
+    expect(requestedRoutes().slice(7)).toEqual([
+      ...Array(5).fill(`GET ${relayUrl}/status`), `POST ${base}/translations`,
+    ])
+    expectSubmission(uploadId)
   })
 
   it("retries complete once when status confirms every part is present", async () => {
@@ -869,17 +871,24 @@ describe("domestic relay uploads", () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
-  it("backs copy polling off to five seconds and falls back at ten minutes", async () => {
+  it("backs off after status errors and falls back at the ten-minute deadline", async () => {
     const copying = reply({ status: "copying" })
     setupRelay().mockResolvedValueOnce(partUrls(1, 2, 3))
       .mockResolvedValueOnce(partReply(1)).mockResolvedValueOnce(partReply(2)).mockResolvedValueOnce(partReply(3))
       .mockResolvedValueOnce({ ...copying, status: 202 })
     const started = Date.now()
     const polls: number[] = []
-    request.mockImplementation(async (method, url) => {
+    const timeouts: Array<number | undefined> = []
+    request.mockImplementation(async (method, url, { timeout }) => {
       if (url === `${relayUrl}/status`) {
-        polls.push(Date.now() - started)
-        return copying
+        const elapsed = Date.now() - started
+        polls.push(elapsed)
+        timeouts.push(timeout)
+        if (elapsed === 599_000) {
+          await Zotero.Promise.delay(timeout!)
+          throw new Error("Request timed out")
+        }
+        return reply(null, 503)
       }
       if (method === "DELETE") return { status: 204 }
       if (method === "POST" && url === `${base}/uploads`) return freshReservation
@@ -891,6 +900,8 @@ describe("domestic relay uploads", () => {
 
     await finishUpload()
     expect(polls.slice(0, 6)).toEqual([2_000, 5_000, 9_000, 14_000, 19_000, 24_000])
+    expect(polls.at(-1)).toBe(599_000)
+    expect(timeouts).toEqual(polls.map((elapsed) => Math.min(600_000 - elapsed, 15_000)))
     expect(Date.now() - started).toBe(600_000)
     expectProxyFallback()
   })
