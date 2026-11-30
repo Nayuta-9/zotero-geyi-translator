@@ -6,9 +6,8 @@ import { getString } from "./locale"
 // the auth flow in modules/auth. Requests use Zotero.HTTP.request, which is
 // exempt from web CORS. Its body accepts only string | Uint8Array, so FormData
 // is unavailable. Reserve the file, upload raw bytes, then create the job with
-// a form-urlencoded request. Upload directly to the signed URL, or use the
-// chunked /uploads/{upload_id}/proxy routes when the backend suggests proxied
-// transfer or the direct upload fails.
+// a form-urlencoded request. The reservation can offer a domestic relay for
+// large files. Otherwise use direct upload or the chunked proxy.
 
 const GCS_UPLOAD_STALL_MS = 30_000
 const GCS_FINALIZE_STALL_MS = 120_000
@@ -19,6 +18,11 @@ const PROXY_CHUNK_TIMEOUT_MAX_MS = 15 * 60_000
 const PROXY_CHUNK_QUANTUM = 256 * 1024
 const PROXY_CHUNK_MAX_BYTES = 30 * 1024 * 1024
 const PROXY_CHUNK_RETRY_DELAYS_MS = [1_000, 3_000]
+const RELAY_STALL_MS = 30_000
+const RELAY_COPY_TIMEOUT_MS = 10 * 60_000
+const RELAY_PART_RETRY_DELAYS_MS = [500, 1_000]
+const RELAY_API_TIMEOUT_MS = 15_000
+const RELAY_DOWNLOAD_TIMEOUT_MS = 30_000
 
 export class ApiError extends Error {
   status: number
@@ -125,7 +129,26 @@ interface UploadTarget {
   upload_id: string
   upload_url: string
   transfer_route?: "direct" | "proxied"
+  relay?: { upload_threshold_bytes: number }
 }
+
+interface RelaySession {
+  part_bytes: number
+  part_count: number
+}
+
+interface RelayPart {
+  part_number: number
+  etag: string
+}
+
+interface RelayStatus {
+  status: "uploading" | "copying" | "copied" | "failed"
+  uploaded_parts?: RelayPart[]
+}
+
+type UploadProgress = (bytes: number) => void
+
 
 interface ProxySession {
   gcs_path: string
@@ -175,6 +198,7 @@ async function requestJSON(
     body?: string | Uint8Array
     singleAttempt?: boolean
     timeout?: number
+    requestObserver?: (xhr: XMLHttpRequest) => void
   } = {},
 ): Promise<any> {
   let xhr: XMLHttpRequest
@@ -184,6 +208,7 @@ async function requestJSON(
       body: opts.body,
       responseType: "text",
       timeout: opts.timeout,
+      ...(opts.requestObserver ? { requestObserver: opts.requestObserver } : {}),
       // The caller checks committed bytes before retrying a chunk.
       ...(opts.singleAttempt ? { successCodes: false, noCache: true, debug: false } : {}),
     }))
@@ -221,6 +246,14 @@ function proxyChunkTimeout(bytes: number): number {
   )
 }
 
+function zoteroTimers() {
+  // The plugin is loaded in a scope without window timers.
+  return ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs") as {
+    setTimeout: (callback: () => void, delay: number) => number
+    clearTimeout: (timer: number) => void
+  }
+}
+
 async function tryDirectUpload(url: string, file: UploadFile): Promise<boolean> {
   let stalled = false
   let stopWatchdog: (() => void) | undefined
@@ -232,11 +265,7 @@ async function tryDirectUpload(url: string, file: UploadFile): Promise<boolean> 
       successCodes: false,
       debug: false,
       requestObserver: (xhr: XMLHttpRequest) => {
-        // The plugin is loaded in a scope without window timers.
-        const { setTimeout, clearTimeout } = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs") as {
-          setTimeout: (callback: () => void, delay: number) => number
-          clearTimeout: (timer: number) => void
-        }
+        const { setTimeout, clearTimeout } = zoteroTimers()
         const abortStalledUpload = () => {
           stalled = true
           xhr.abort()
@@ -265,6 +294,251 @@ async function tryDirectUpload(url: string, file: UploadFile): Promise<boolean> 
   }
 }
 
+function uploadQuery(file: UploadFile): string {
+  return encodeForm({
+    filename: file.name,
+    file_size: file.bytes.length,
+    content_type: file.contentType || undefined,
+  })
+}
+
+type PrivilegedXHR = new (options: { mozAnon: boolean }) =>
+  XMLHttpRequest & { mozBackgroundRequest: boolean }
+
+let relayXHR: PrivilegedXHR | undefined
+
+function requestRelayObject(
+  method: "GET" | "PUT",
+  url: string,
+  body?: Uint8Array,
+  observe?: (xhr: XMLHttpRequest) => void,
+): Promise<XMLHttpRequest> {
+  // Use privileged Gecko XHR as in the GCS path. Zotero.HTTP adds a default
+  // Content-Type to PUT bodies and logs query strings, which include OSS signatures.
+  const XHR = relayXHR ??= (Components.utils.Sandbox(
+    Services.scriptSecurityManager.getSystemPrincipal(),
+    { wantGlobalProperties: ["XMLHttpRequest"] },
+  ) as { XMLHttpRequest: PrivilegedXHR }).XMLHttpRequest
+  return new Promise((resolve, reject) => {
+    const xhr = new XHR({ mozAnon: true })
+    xhr.mozBackgroundRequest = true
+    xhr.open(method, url)
+    if (method === "GET") {
+      xhr.responseType = "arraybuffer"
+      xhr.timeout = RELAY_DOWNLOAD_TIMEOUT_MS
+    }
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) resolve(xhr)
+      else reject(new ApiError(xhr.status, `HTTP ${xhr.status}`))
+    }
+    xhr.onerror = () => reject(new Error("Relay transfer failed"))
+    xhr.ontimeout = () => reject(new Error("Relay transfer timed out"))
+    xhr.onabort = () => reject(Object.assign(new Error("Relay transfer cancelled"), { name: "AbortError" }))
+    observe?.(xhr)
+    const bytes = body?.buffer instanceof ArrayBuffer ? body as Uint8Array<ArrayBuffer> : body && new Uint8Array(body)
+    xhr.send(bytes)
+  })
+}
+
+async function uploadRelayParts(
+  url: string,
+  headers: Record<string, string>,
+  file: UploadFile,
+  onProgress: UploadProgress,
+): Promise<void> {
+  const { setTimeout, clearTimeout } = zoteroTimers()
+  const active = new Set<XMLHttpRequest>()
+  let stopped = false
+  let timer: number | undefined
+  let resetWatchdog!: () => void
+  const watchdog = new Promise<never>((_, reject) => {
+    resetWatchdog = () => {
+      if (timer !== undefined) clearTimeout(timer)
+      timer = setTimeout(() => reject(new Error("Relay upload stalled")), RELAY_STALL_MS)
+    }
+  })
+  resetWatchdog()
+
+  async function track<T>(
+    send: (observe: (xhr: XMLHttpRequest) => void) => Promise<T>,
+    progress?: UploadProgress,
+  ): Promise<T> {
+    if (stopped) throw new Error("Relay upload stopped")
+    let xhr: XMLHttpRequest | undefined
+    try {
+      return await send((request) => {
+        xhr = request
+        active.add(request)
+        if (progress) request.upload.onprogress = (event) => progress(event.loaded)
+      })
+    } finally {
+      if (xhr) {
+        active.delete(xhr)
+        if (progress) xhr.upload.onprogress = null
+      }
+    }
+  }
+
+  function control<T>(method: string, path: string, body?: object): Promise<T> {
+    return track((requestObserver) => requestJSON(method, `${url}${path}`, {
+      headers,
+      body: body && JSON.stringify(body),
+      singleAttempt: true,
+      requestObserver,
+    }))
+  }
+
+  async function transfer(): Promise<void> {
+    const { part_bytes: partBytes, part_count: partCount } =
+      await control<RelaySession>("POST", `/init?${uploadQuery(file)}`)
+    if (!Number.isSafeInteger(partBytes) || partBytes <= 0 || partCount < 1 ||
+        partCount !== Math.ceil(file.bytes.length / partBytes)) {
+      throw new Error("Invalid relay upload session")
+    }
+    const etags = new Map<number, string>()
+    const highWater = new Map<number, number>()
+    let uploaded = 0
+
+    function partSize(part: number): number {
+      return Math.min(partBytes, file.bytes.length - (part - 1) * partBytes)
+    }
+
+    function recordProgress(part: number, loaded: number): void {
+      const previous = highWater.get(part) ?? 0
+      if (stopped || loaded <= previous) return
+      highWater.set(part, loaded)
+      uploaded += loaded - previous
+      resetWatchdog()
+      onProgress(uploaded)
+    }
+
+    function recordPart(part: number, etag: string): void {
+      if (stopped) return
+      if (!etags.has(part)) resetWatchdog()
+      etags.set(part, etag)
+      recordProgress(part, partSize(part))
+    }
+
+    async function reconcile(): Promise<void> {
+      const status = await control<RelayStatus>("GET", "/status")
+      if (status.status !== "uploading") throw new Error("Relay upload is no longer accepting parts")
+      for (const { part_number, etag } of status.uploaded_parts ?? []) {
+        if (Number.isInteger(part_number) && part_number >= 1 && part_number <= partCount &&
+            etag && !etags.has(part_number)) {
+          recordPart(part_number, etag)
+        }
+      }
+    }
+
+    async function put(part: number, signedUrl: string): Promise<void> {
+      if (etags.has(part)) return
+      const offset = (part - 1) * partBytes
+      try {
+        const response = await track(
+          (observe) => requestRelayObject("PUT", signedUrl, file.bytes.subarray(offset, offset + partBytes), observe),
+          (loaded) => recordProgress(part, Math.min(loaded, partSize(part))),
+        )
+        const etag = response.getResponseHeader("ETag")
+        if (etag) recordPart(part, etag)
+      } catch (error) {
+        if (stopped || isUploadCancelled(error)) throw error
+        // A lost response may still have left a part in OSS. Check status before retrying.
+      }
+    }
+
+    async function uploadPart(part: number, signedUrl: string, firstAttemptDone: boolean): Promise<void> {
+      if (!firstAttemptDone) await put(part, signedUrl)
+      for (const delay of RELAY_PART_RETRY_DELAYS_MS) {
+        if (etags.has(part)) return
+        await Zotero.Promise.delay(delay)
+        await reconcile()
+        await put(part, signedUrl)
+      }
+      if (!etags.has(part)) throw new Error("Relay part retries exhausted")
+    }
+
+    const partNumbers = Array.from({ length: partCount }, (_, index) => index + 1)
+    for (let offset = 0; offset < partCount; offset += 20) {
+      const batch = partNumbers.slice(offset, offset + 20).filter((part) => !etags.has(part))
+      if (!batch.length) continue
+      const { urls } = await control<{ urls: { part_number: number; url: string }[] }>(
+        "POST", "/part-urls", { part_numbers: batch },
+      )
+      const signedUrls = new Map(urls.map(({ part_number, url: signedUrl }) => [part_number, signedUrl]))
+      const signedUrlFor = (part: number): string => {
+        const signedUrl = signedUrls.get(part)
+        if (!signedUrl) throw new Error("Missing relay part URL")
+        return signedUrl
+      }
+      const firstParts = offset === 0 ? batch.splice(0, 2) : []
+      if (firstParts.length) {
+        await Promise.all(firstParts.map((part) => put(part, signedUrlFor(part))))
+        // Check for a lost PUT response before giving up on the first two parts.
+        if (firstParts.length === 2 && !firstParts.some((part) => etags.has(part))) {
+          await reconcile()
+          if (!firstParts.some((part) => etags.has(part))) throw new Error("Relay probe failed")
+        }
+        await Promise.all(firstParts.map((part) => uploadPart(part, signedUrlFor(part), true)))
+      }
+      for (let i = 0; i < batch.length; i += 3) {
+        await Promise.all(batch.slice(i, i + 3).map((part) => uploadPart(part, signedUrlFor(part), false)))
+      }
+    }
+    const status = await control<RelayStatus>("POST", "/complete", {
+      parts: partNumbers.map((part_number) => ({ part_number, etag: etags.get(part_number)! })),
+    })
+    if (status.status === "failed") throw new Error("Relay copy failed")
+  }
+
+  try {
+    await Promise.race([watchdog, transfer()])
+  } finally {
+    stopped = true
+    if (timer !== undefined) clearTimeout(timer)
+    for (const xhr of active) xhr.abort()
+  }
+}
+
+async function waitForRelayCopy(url: string, headers: Record<string, string>): Promise<void> {
+  const deadline = Date.now() + RELAY_COPY_TIMEOUT_MS
+  for (let interval = 2_000; Date.now() < deadline; interval = Math.min(interval + 1_000, 5_000)) {
+    await Zotero.Promise.delay(Math.min(interval, deadline - Date.now()))
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    let status: RelayStatus
+    try {
+      status = await requestJSON("GET", `${url}/status`, {
+        headers,
+        singleAttempt: true,
+        timeout: Math.min(remaining, RELAY_API_TIMEOUT_MS),
+      })
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 0 || error.status === 429 || error.status >= 500)) continue
+      throw error
+    }
+    if (status.status === "copied" && Date.now() < deadline) return
+    if (status.status === "failed") throw new Error("Relay copy failed")
+  }
+  throw new Error("Relay copy timed out")
+}
+
+async function tryRelayUpload(url: string, key: string, file: UploadFile, onProgress: UploadProgress): Promise<boolean> {
+  const headers = { ...authHeaders(key), "Content-Type": "application/json" }
+  try {
+    await uploadRelayParts(url, headers, file, onProgress)
+    await waitForRelayCopy(url, headers)
+    return true
+  } catch (error) {
+    try {
+      await requestJSON("DELETE", url, { headers, singleAttempt: true, timeout: RELAY_API_TIMEOUT_MS })
+    } catch {
+      // Cleanup is best effort. The original failure determines whether to fall back.
+    }
+    if (isUploadCancelled(error)) throw error
+    return false
+  }
+}
+
 function isProxySessionInvalid(error: unknown): boolean {
   return error instanceof ApiError && (error.status === 409 || error.status === 403)
 }
@@ -278,16 +552,12 @@ async function uploadProxySession(
   url: string,
   headers: Record<string, string>,
   file: UploadFile,
+  onProgress?: UploadProgress,
 ): Promise<void> {
   const total = file.bytes.length
-  const query = encodeForm({
-    filename: file.name,
-    file_size: total,
-    content_type: file.contentType || undefined,
-  })
   let init: ProxySession
   try {
-    init = await requestJSON("POST", `${url}/init?${query}`, {
+    init = await requestJSON("POST", `${url}/init?${uploadQuery(file)}`, {
       headers,
       singleAttempt: true,
       timeout: PROXY_INIT_TIMEOUT_MS,
@@ -342,6 +612,7 @@ async function uploadProxySession(
         singleAttempt: true,
         timeout: proxyChunkTimeout(body.length),
       }))
+      onProgress?.(progress.committed)
       if (progress.done) return
       if (progress.committed === offset) throw new Error("Proxy upload stalled")
       offset = progress.committed
@@ -350,6 +621,7 @@ async function uploadProxySession(
       if (stopProxyRetry(error)) throw error
       try {
         const progress = await status()
+        onProgress?.(progress.committed)
         if (progress.done) return
         if (progress.committed > offset) {
           offset = progress.committed
@@ -367,7 +639,9 @@ async function uploadProxySession(
     }
   }
 
-  if (!(await status()).done) throw new Error("Proxy upload incomplete")
+  const final = await status()
+  if (!final.done) throw new Error("Proxy upload incomplete")
+  onProgress?.(final.committed)
 }
 
 async function uploadViaProxy(
@@ -375,15 +649,16 @@ async function uploadViaProxy(
   key: string,
   uploadId: string,
   file: UploadFile,
+  onProgress?: UploadProgress,
 ): Promise<void> {
   const url = `${base}/uploads/${encodeURIComponent(uploadId)}/proxy`
   const headers = authHeaders(key)
   try {
     try {
-      await uploadProxySession(url, headers, file)
+      await uploadProxySession(url, headers, file, onProgress)
     } catch (error) {
       if (!isProxySessionInvalid(error)) throw error
-      await uploadProxySession(url, headers, file)
+      await uploadProxySession(url, headers, file, onProgress)
     }
   } catch (error) {
     if (isUploadCancelled(error)) throw error
@@ -423,11 +698,12 @@ export const api = {
   async createTranslation(
     file: UploadFile,
     opts: TranslateOptions,
+    onUploadProgress?: UploadProgress,
   ): Promise<Job> {
     const { key, base } = requireCreds()
 
     // 1. Reserve the upload.
-    const target: UploadTarget = await requestJSON("POST", `${base}/uploads`, {
+    const reserve = (): Promise<UploadTarget> => requestJSON("POST", `${base}/uploads`, {
       headers: { ...authHeaders(key), "Content-Type": "application/json" },
       body: JSON.stringify({
         filename: file.name,
@@ -435,9 +711,25 @@ export const api = {
         file_size: file.bytes.length,
       }),
     })
+    let target = await reserve()
 
     // 2. Upload the raw bytes.
-    if (target.transfer_route === "proxied" || !(await tryDirectUpload(target.upload_url, file))) {
+    if (target.relay && file.bytes.length > target.relay.upload_threshold_bytes) {
+      let reportedBytes = 0
+      const reportProgress: UploadProgress = (bytes) => {
+        if (bytes <= reportedBytes) return
+        reportedBytes = bytes
+        onUploadProgress?.(bytes)
+      }
+      const relayUrl = `${base}/uploads/${encodeURIComponent(target.upload_id)}/relay`
+      if (!(await tryRelayUpload(relayUrl, key, file, reportProgress))) {
+        // The backend refuses to create a job from a reservation whose relay
+        // row was cancelled or failed, so the proxy fallback always starts
+        // from a fresh reservation.
+        target = await reserve()
+        await uploadViaProxy(base, key, target.upload_id, file, reportProgress)
+      }
+    } else if (target.transfer_route === "proxied" || !(await tryDirectUpload(target.upload_url, file))) {
       await uploadViaProxy(base, key, target.upload_id, file)
     }
 
@@ -488,10 +780,35 @@ export const api = {
   async getDownloadUrl(
     jobId: string,
     fmt: string,
-  ): Promise<{ url: string; filename: string; proxy_url?: string | null }> {
+  ): Promise<{ url: string; filename: string; proxy_url?: string | null; relay_url?: string | null }> {
     const { key, base } = requireCreds()
     return requestJSON("GET", `${base}/translations/${jobId}/outputs/${fmt}`, {
       headers: authHeaders(key),
     })
+  },
+
+  async downloadOutput(jobId: string, format: string): Promise<Uint8Array> {
+    const { relay_url, url, proxy_url } = await api.getDownloadUrl(jobId, format)
+    let lastError: unknown
+    if (relay_url) {
+      try {
+        const response = await requestRelayObject("GET", relay_url)
+        return new Uint8Array(response.response)
+      } catch (error) {
+        lastError = error
+      }
+    }
+    for (const candidate of [url, proxy_url]) {
+      if (!candidate) continue
+      try {
+        const response = await Zotero.HTTP.request("GET", candidate, withPluginIdentity(candidate, {
+          responseType: "arraybuffer",
+        }))
+        return new Uint8Array(response.response)
+      } catch (error) {
+        lastError = error
+      }
+    }
+    throw lastError || new Error(getString("output-download-failed"))
   },
 }

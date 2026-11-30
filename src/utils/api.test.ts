@@ -10,6 +10,7 @@ const uploadId = "uploads/owner/reservation.pdf"
 const directUrl = "https://storage.googleapis.com/bucket/reservation.pdf"
 const signedUrl = `${directUrl}?X-Goog-Signature=test-signature`
 const proxyUrl = `${base}/uploads/uploads%2Fowner%2Freservation.pdf/proxy`
+const relayUrl = `${base}/uploads/${encodeURIComponent(uploadId)}/relay`
 const chunkBytes = 8 * 1024 * 1024
 const file = { name: "résumé & figures.pdf", contentType: "application/pdf", bytes: new Uint8Array([1, 2, 3]) }
 const opts: TranslateOptions = { targetLanguage: "zh", layoutMode: "preserve", precisionMode: "standard" }
@@ -28,7 +29,12 @@ const request = vi.fn<(method: string, url: string, options: {
   timeout?: number
   successCodes?: false
   requestObserver?: (xhr: XMLHttpRequest) => void
-}) => Promise<{ status: number; responseText?: string }>>()
+}) => Promise<{
+  status: number
+  responseText?: string
+  response?: ArrayBuffer
+  getResponseHeader?: (name: string) => string | null
+}>>()
 
 function reply(body: unknown, status = 200) {
   return { status, responseText: JSON.stringify(body) }
@@ -41,9 +47,9 @@ function reserve(transfer_route?: "direct" | "proxied") {
   return reply({ upload_id: uploadId, upload_url: signedUrl, transfer_route })
 }
 
-function session(total = file.bytes.length, sessionId = "session-1") {
+function session(total = file.bytes.length, sessionId = "session-1", gcsPath = uploadId) {
   return reply({
-    gcs_path: uploadId,
+    gcs_path: gcsPath,
     session: sessionId,
     exp: 1_900_000_000,
     sig: "test-envelope-signature",
@@ -52,20 +58,21 @@ function session(total = file.bytes.length, sessionId = "session-1") {
   })
 }
 
-function progress(committed: number, done: boolean) {
-  return reply({ gcs_path: uploadId, committed, done })
+function progress(committed: number, done: boolean, gcsPath = uploadId) {
+  return reply({ gcs_path: gcsPath, committed, done })
 }
 
 function requestedRoutes() {
   return request.mock.calls.map(([method, url]) => `${method} ${url.split("?")[0]}`)
 }
 
-function expectSubmission() {
+function expectSubmission(expectedUploadId = uploadId) {
   const [method, url, options] = request.mock.lastCall!
   expect([method, url]).toEqual(["POST", `${base}/translations`])
-  expect(new URLSearchParams(String(options.body)).get("upload_id")).toBe(uploadId)
+  expect(new URLSearchParams(String(options.body)).get("upload_id")).toBe(expectedUploadId)
   for (const [, url, { headers }] of request.mock.calls) {
-    expect(headers["X-Geyi-Client"]).toBe(config.userAgent)
+    if (url.startsWith("https://relay.example.test/")) expect(headers).toEqual({})
+    else expect(headers["X-Geyi-Client"]).toBe(config.userAgent)
     expect(headers.Authorization).toBe(url.startsWith(base) ? `Bearer ${key}` : undefined)
   }
 }
@@ -78,10 +85,47 @@ function stubZotero(locale = "en-US") {
   })
 }
 
+const relayRequests: MockRelayXHR[] = []
+
+class MockRelayXHR {
+  upload = { onprogress: null as ((event: { loaded: number }) => void) | null }
+  status = 0
+  response?: ArrayBuffer
+  getResponseHeader: (name: string) => string | null = () => null
+  onload?: () => void
+  onerror?: () => void
+  onabort?: () => void
+  private method = ""
+  private url = ""
+
+  open(method: string, url: string) {
+    this.method = method
+    this.url = url
+  }
+
+  send(body?: Uint8Array) {
+    relayRequests.push(this)
+    void request(this.method, this.url, { headers: {}, body }).then((response) => {
+      this.status = response.status
+      this.response = response.response
+      if (response.getResponseHeader) this.getResponseHeader = response.getResponseHeader
+      this.onload?.()
+    }, (error: unknown) => {
+      if (error instanceof CancelledException) this.onabort?.()
+      else this.onerror?.()
+    })
+  }
+
+  abort = vi.fn(() => this.onabort?.())
+}
+
 beforeEach(() => {
   request.mockReset()
+  relayRequests.length = 0
   vi.mocked(clearCredentials).mockClear()
   stubZotero()
+  vi.stubGlobal("Components", { utils: { Sandbox: () => ({ XMLHttpRequest: MockRelayXHR }) } })
+  vi.stubGlobal("Services", { scriptSecurityManager: { getSystemPrincipal: () => ({}) } })
 })
 
 afterEach(() => {
@@ -414,9 +458,9 @@ describe("createTranslation uploads", () => {
   })
 
   it.each([
-    ["zh-CN", "文件会直接上传至云存储。无法直传时，由格译服务器转发。"],
-    ["en-US", "Files are uploaded directly to cloud storage, or through Geyi’s server when direct upload is unavailable."],
-  ])("describes both upload routes in %s settings", (locale, message) => {
+    ["zh-CN", "国内中转可用时，大文件优先走中转。文件也可直传云存储或由格译服务器转发。"],
+    ["en-US", "Geyi uses a domestic relay for large files when available. Files can also upload directly to cloud storage or through Geyi’s server."],
+  ])("describes available upload routes in %s settings", (locale, message) => {
     stubZotero(locale)
     expect(getString("pref-upload-strategy")).toBe(message)
   })
@@ -461,5 +505,341 @@ describe("createTranslation uploads", () => {
       `POST ${proxyUrl}/init`, `POST ${base}/translations`,
     ])
     expectSubmission()
+  })
+})
+
+describe("domestic relay uploads", () => {
+  const partUrl = (part: number) => `https://relay.example.test/upload/${part}`
+  const relayFile = { ...file, bytes: new Uint8Array([1, 2, 3, 4, 5]) }
+  const partReply = (part: number) => ({
+    status: 200,
+    getResponseHeader: (name: string) => name === "ETag" ? `"part-${part}"` : null,
+  })
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.stubGlobal("ChromeUtils", { importESModule: () => ({ setTimeout, clearTimeout }) })
+  })
+
+  function setupRelay(init?: ReturnType<typeof reply>) {
+    return request
+      .mockResolvedValueOnce(reply({
+        upload_id: uploadId,
+        upload_url: signedUrl,
+        transfer_route: "proxied",
+        relay: { upload_threshold_bytes: 3 },
+      }))
+      .mockResolvedValueOnce(init ?? reply({
+        relay_id: "relay-1", part_bytes: 2, part_count: 3, expires_at: "2026-12-01T00:00:00Z",
+      }))
+  }
+
+  function partUrls(...parts: number[]) {
+    return reply({ urls: parts.map((part_number) => ({ part_number, url: partUrl(part_number) })) })
+  }
+
+  const freshId = "uploads/owner/fresh.pdf"
+  const freshProxy = `${base}/uploads/${encodeURIComponent(freshId)}/proxy`
+  const freshReservation = reply({
+    upload_id: freshId, upload_url: signedUrl, relay: { upload_threshold_bytes: 3 },
+  })
+  const freshSession = session(relayFile.bytes.length, "session-1", freshId)
+  const freshProgress = progress(relayFile.bytes.length, true, freshId)
+  const fallbackRoutes = [
+    `DELETE ${relayUrl}`, `POST ${base}/uploads`, `POST ${freshProxy}/init`,
+    `PUT ${freshProxy}/chunk`, `POST ${base}/translations`,
+  ]
+
+  function expectProxyFallback() {
+    expect(requestedRoutes().slice(-fallbackRoutes.length)).toEqual(fallbackRoutes)
+    expect(requestedRoutes().filter((route) => route === `POST ${base}/uploads`)).toHaveLength(2)
+    expectSubmission(freshId)
+  }
+
+  function mockProxyFallback() {
+    request.mockResolvedValueOnce({ status: 204 })
+      .mockResolvedValueOnce(freshReservation)
+      .mockResolvedValueOnce(freshSession)
+      .mockResolvedValueOnce(freshProgress)
+      .mockResolvedValueOnce(reply(job))
+  }
+
+  async function finishUpload() {
+    const completed = expect(api.createTranslation(relayFile, opts)).resolves.toEqual(job)
+    await vi.runAllTimersAsync()
+    await completed
+  }
+
+  it.each([4, 5])("preserves the direct route when size is at or below threshold %i", async (size) => {
+    request.mockResolvedValueOnce(reply({
+      upload_id: uploadId,
+      upload_url: signedUrl,
+      relay: { upload_threshold_bytes: 5 },
+    })).mockResolvedValueOnce({ status: 200 }).mockResolvedValueOnce(reply(job))
+
+    await expect(api.createTranslation({ ...file, bytes: new Uint8Array(size) }, opts)).resolves.toEqual(job)
+    expect(requestedRoutes()).toEqual([`POST ${base}/uploads`, `PUT ${directUrl}`, `POST ${base}/translations`])
+  })
+
+  it("uploads raw parts, completes with ETags, and submits the same reservation after copy", async () => {
+    setupRelay().mockResolvedValueOnce(partUrls(1, 2, 3))
+      .mockResolvedValueOnce(partReply(1)).mockResolvedValueOnce(partReply(2)).mockResolvedValueOnce(partReply(3))
+      .mockResolvedValueOnce(reply({ status: "copying" }, 202))
+    const polls: number[] = []
+    const started = Date.now()
+    request.mockImplementationOnce(async () => {
+      polls.push(Date.now() - started)
+      return reply({ status: "copying" })
+    }).mockImplementationOnce(async () => {
+      polls.push(Date.now() - started)
+      return reply({ status: "copied" })
+    }).mockResolvedValueOnce(reply(job))
+
+    await finishUpload()
+    expect(requestedRoutes()).toEqual([
+      `POST ${base}/uploads`, `POST ${relayUrl}/init`, `POST ${relayUrl}/part-urls`,
+      ...[1, 2, 3].map((part) => `PUT ${partUrl(part)}`), `POST ${relayUrl}/complete`,
+      `GET ${relayUrl}/status`, `GET ${relayUrl}/status`, `POST ${base}/translations`,
+    ])
+    const [, initUrl] = request.mock.calls[1]
+    expect(Object.fromEntries(new URL(initUrl).searchParams)).toEqual({
+      filename: file.name, content_type: file.contentType, file_size: "5",
+    })
+    expect(JSON.parse(String(request.mock.calls[2][2].body))).toEqual({ part_numbers: [1, 2, 3] })
+    expect(request.mock.calls.slice(3, 6).map(([, , options]) => options.body)).toEqual([
+      new Uint8Array([1, 2]), new Uint8Array([3, 4]), new Uint8Array([5]),
+    ])
+    expect(JSON.parse(String(request.mock.calls[6][2].body))).toEqual({
+      parts: [1, 2, 3].map((part_number) => ({ part_number, etag: `"part-${part_number}"` })),
+    })
+    expect(polls).toEqual([2_000, 5_000])
+    expectSubmission()
+  })
+
+  it("uses the ETags from status and skips parts already uploaded after a lost response", async () => {
+    setupRelay().mockResolvedValueOnce(partUrls(1, 2, 3))
+      .mockRejectedValueOnce(new Error("Connection lost")).mockResolvedValueOnce(partReply(2))
+      .mockResolvedValueOnce(reply({ status: "uploading", uploaded_parts: [
+        { part_number: 1, etag: '"recovered-1"', size: 2 },
+        { part_number: 3, etag: '"recovered-3"', size: 1 },
+      ] }))
+      .mockResolvedValueOnce(reply({ status: "copying" }, 202))
+      .mockResolvedValueOnce(reply({ status: "copied" })).mockResolvedValueOnce(reply(job))
+
+    await finishUpload()
+    expect(requestedRoutes().filter((route) => route.startsWith("PUT "))).toEqual([
+      `PUT ${partUrl(1)}`, `PUT ${partUrl(2)}`,
+    ])
+    const complete = request.mock.calls.find(([, url]) => url === `${relayUrl}/complete`)!
+    expect(JSON.parse(String(complete[2].body)).parts.map((part: { etag: string }) => part.etag))
+      .toEqual(['"recovered-1"', '"part-2"', '"recovered-3"'])
+  })
+
+  it("deletes the relay and falls back if init fails", async () => {
+    setupRelay(reply({ detail: { code: "relay_unavailable" } }, 409))
+    mockProxyFallback()
+
+    await finishUpload()
+    expect(requestedRoutes()).toEqual([
+      `POST ${base}/uploads`, `POST ${relayUrl}/init`, ...fallbackRoutes,
+    ])
+    expectProxyFallback()
+  })
+
+  it("stops after the first two parts fail and status confirms neither was uploaded", async () => {
+    setupRelay().mockResolvedValueOnce(partUrls(1, 2, 3))
+      .mockResolvedValueOnce(reply(null, 503)).mockResolvedValueOnce(reply(null, 503))
+      .mockResolvedValueOnce(reply({ status: "uploading", uploaded_parts: [] }))
+    mockProxyFallback()
+
+    await finishUpload()
+    expect(requestedRoutes().slice(3)).toEqual([
+      `PUT ${partUrl(1)}`, `PUT ${partUrl(2)}`, `GET ${relayUrl}/status`, ...fallbackRoutes,
+    ])
+    expectProxyFallback()
+  })
+
+  it("checks status before each retry and falls back after three attempts", async () => {
+    const unavailable = reply(null, 503)
+    const uploading = reply({ status: "uploading" })
+    setupRelay().mockResolvedValueOnce(partUrls(1, 2, 3))
+      .mockResolvedValueOnce(partReply(1)).mockResolvedValueOnce(partReply(2))
+      .mockResolvedValueOnce(unavailable).mockResolvedValueOnce(uploading)
+      .mockResolvedValueOnce(unavailable).mockResolvedValueOnce(uploading)
+      .mockResolvedValueOnce(unavailable)
+    mockProxyFallback()
+
+    await finishUpload()
+    expect(requestedRoutes().slice(5, 11)).toEqual([
+      `PUT ${partUrl(3)}`, `GET ${relayUrl}/status`, `PUT ${partUrl(3)}`,
+      `GET ${relayUrl}/status`, `PUT ${partUrl(3)}`, `DELETE ${relayUrl}`,
+    ])
+    expectProxyFallback()
+  })
+
+  it("deletes the relay after copy fails and keeps progress monotonic across fallback", async () => {
+    setupRelay().mockResolvedValueOnce(partUrls(1, 2, 3))
+      .mockResolvedValueOnce(partReply(1)).mockResolvedValueOnce(partReply(2)).mockResolvedValueOnce(partReply(3))
+      .mockResolvedValueOnce(reply({ status: "copying" }, 202))
+      .mockResolvedValueOnce(reply({ status: "failed", failure_reason: "copy_failed" }))
+    mockProxyFallback()
+    const reported = vi.fn()
+
+    const completed = expect(api.createTranslation(relayFile, opts, reported)).resolves.toEqual(job)
+    await vi.runAllTimersAsync()
+    await completed
+    expect(requestedRoutes().at(-6)).toBe(`GET ${relayUrl}/status`)
+    expect(reported.mock.calls).toEqual([[2], [4], [5]])
+    expectProxyFallback()
+  })
+
+  it("reserves a new upload before proxy fallback and submits the job with the new upload ID", async () => {
+    setupRelay(reply(null, 503))
+    mockProxyFallback()
+
+    await finishUpload()
+    expectProxyFallback()
+    const [originalReservation, freshReservationCall] = request.mock.calls.filter(
+      ([method, url]) => method === "POST" && url === `${base}/uploads`,
+    )
+    expect(freshReservationCall[2].body).toEqual(originalReservation[2].body)
+  })
+
+  it("aborts a stalled PUT at 30 seconds and deletes the relay before falling back", async () => {
+    setupRelay().mockResolvedValueOnce(partUrls(1, 2, 3))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce(partReply(2))
+    mockProxyFallback()
+    const completed = expect(api.createTranslation(relayFile, opts)).resolves.toEqual(job)
+
+    await vi.advanceTimersByTimeAsync(29_999)
+    const [xhr] = relayRequests
+    expect(xhr.abort).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    await completed
+    expect(xhr.abort).toHaveBeenCalledOnce()
+    expect(xhr.upload.onprogress).toBeNull()
+    expectProxyFallback()
+  })
+
+  it("extends the stall deadline only when bytes advance", async () => {
+    setupRelay().mockResolvedValueOnce(partUrls(1, 2, 3))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce(partReply(2))
+    mockProxyFallback()
+    const completed = expect(api.createTranslation(relayFile, opts)).resolves.toEqual(job)
+
+    await vi.advanceTimersByTimeAsync(20_000)
+    const [xhr] = relayRequests
+    xhr.upload.onprogress?.({ loaded: 1 })
+    await vi.advanceTimersByTimeAsync(29_999)
+    xhr.upload.onprogress?.({ loaded: 1 })
+    expect(xhr.abort).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    await completed
+    expect(xhr.abort).toHaveBeenCalledOnce()
+    expectProxyFallback()
+  })
+
+  it("deletes the relay and propagates cancellation without a proxy upload", async () => {
+    const cancelled = new CancelledException("Request cancelled")
+    setupRelay().mockResolvedValueOnce(partUrls(1, 2, 3))
+      .mockRejectedValueOnce(cancelled).mockResolvedValueOnce(partReply(2))
+      .mockResolvedValueOnce({ status: 204 })
+
+    await expect(api.createTranslation(relayFile, opts)).rejects.toMatchObject({ name: "AbortError" })
+    expect(requestedRoutes().slice(3)).toEqual([
+      `PUT ${partUrl(1)}`, `PUT ${partUrl(2)}`, `DELETE ${relayUrl}`,
+    ])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it("backs copy polling off to five seconds and falls back at ten minutes", async () => {
+    const copying = reply({ status: "copying" })
+    setupRelay().mockResolvedValueOnce(partUrls(1, 2, 3))
+      .mockResolvedValueOnce(partReply(1)).mockResolvedValueOnce(partReply(2)).mockResolvedValueOnce(partReply(3))
+      .mockResolvedValueOnce({ ...copying, status: 202 })
+    const started = Date.now()
+    const polls: number[] = []
+    request.mockImplementation(async (method, url) => {
+      if (url === `${relayUrl}/status`) {
+        polls.push(Date.now() - started)
+        return copying
+      }
+      if (method === "DELETE") return { status: 204 }
+      if (method === "POST" && url === `${base}/uploads`) return freshReservation
+      if (url.startsWith(`${freshProxy}/init`)) return freshSession
+      if (url === `${freshProxy}/chunk`) return freshProgress
+      if (url === `${base}/translations`) return reply(job)
+      throw new Error("Unexpected request")
+    })
+
+    await finishUpload()
+    expect(polls.slice(0, 6)).toEqual([2_000, 5_000, 9_000, 14_000, 19_000, 24_000])
+    expect(Date.now() - started).toBe(600_000)
+    expectProxyFallback()
+  })
+
+  it("batches part URLs by 20 and runs at most three PUTs at once", async () => {
+    const bytes = new Uint8Array(24)
+    setupRelay(reply({ part_bytes: 1, part_count: 24 }))
+    const batches: number[][] = []
+    let concurrent = 0
+    let peak = 0
+    request.mockImplementation(async (method, url, options) => {
+      if (url === `${relayUrl}/part-urls`) {
+        const parts: number[] = JSON.parse(String(options.body)).part_numbers
+        batches.push(parts)
+        return partUrls(...parts)
+      }
+      if (method === "PUT" && url.startsWith(partUrl(0).slice(0, -1))) {
+        peak = Math.max(peak, ++concurrent)
+        await Zotero.Promise.delay(50)
+        concurrent--
+        return partReply(Number(url.split("/").pop()))
+      }
+      if (url === `${relayUrl}/complete`) return reply({ status: "copying" }, 202)
+      if (url === `${relayUrl}/status`) return reply({ status: "copied" })
+      if (url === `${base}/translations`) return reply(job)
+      throw new Error("Unexpected request")
+    })
+
+    const completed = expect(api.createTranslation({ ...file, bytes }, opts)).resolves.toEqual(job)
+    await vi.runAllTimersAsync()
+    await completed
+    expect(batches.map((batch) => batch.length)).toEqual([20, 4])
+    expect(batches.flat()).toEqual(Array.from({ length: 24 }, (_, i) => i + 1))
+    expect(peak).toBe(3)
+  })
+})
+
+describe("output downloads", () => {
+  const outputUrl = "https://storage.example.test/output.pdf"
+  const relayOutput = "https://relay.example.test/output.pdf"
+  const proxyOutput = "https://proxy.example.test/output.pdf"
+  const linkEndpoint = `${base}/translations/job-1/outputs/pdf`
+  const bytes = new Uint8Array([1, 2, 3])
+
+  it.each<{ relay?: string | null; failures: string[]; order: string[] }>([
+    { relay: relayOutput, failures: [], order: [relayOutput] },
+    { relay: relayOutput, failures: [relayOutput], order: [relayOutput, outputUrl] },
+    { relay: relayOutput, failures: [relayOutput, outputUrl], order: [relayOutput, outputUrl, proxyOutput] },
+    { relay: null, failures: [outputUrl], order: [outputUrl, proxyOutput] },
+    { relay: undefined, failures: [], order: [outputUrl] },
+  ])("tries output URLs in order $order", async ({ relay, failures, order }) => {
+    request.mockResolvedValueOnce(reply({
+      relay_url: relay, url: outputUrl, proxy_url: proxyOutput, filename: "output.pdf",
+    })).mockImplementation(async (_method, url) => {
+      if (failures.includes(url)) {
+        if (url === relayOutput) return { status: 503 }
+        throw new Error("Download failed")
+      }
+      return { status: 200, response: bytes.buffer }
+    })
+
+    await expect(api.downloadOutput("job-1", "pdf")).resolves.toEqual(bytes)
+    expect(requestedRoutes()).toEqual([`GET ${linkEndpoint}`, ...order.map((url) => `GET ${url}`)])
+    expect(request.mock.calls[0][2].headers.Authorization).toBe(`Bearer ${key}`)
+    expect(request.mock.calls.slice(1).every(([, , options]) => !options.headers.Authorization)).toBe(true)
   })
 })

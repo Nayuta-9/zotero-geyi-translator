@@ -1,7 +1,6 @@
 import { config } from "../utils/config"
 import { getString } from "../utils/locale"
 import { getPref } from "../utils/prefs"
-import { withPluginIdentity } from "../utils/http"
 import { logDebug } from "../utils/log"
 import { api, ApiError, type Job, type OutputItem, type TranslateOptions } from "../utils/api"
 import { accountLabel } from "./accountNotice"
@@ -395,6 +394,7 @@ async function runTranslation(
     job = await api.createTranslation(
       { name: `${origName}.pdf`, bytes, contentType: "application/pdf" },
       effectiveOpts,
+      (uploaded) => pw.changeLine({ progress: 5 + Math.floor(14 * uploaded / bytes.length) }),
     )
   } catch (error: any) {
     const message =
@@ -695,23 +695,6 @@ function selectOutputs(outputs: OutputItem[], options: TranslateOptions): Output
 // details are unknown gets the notice but not the tag.
 const INCOMPLETE_TAG = "格译-不完整"
 
-async function downloadOutput(jobId: string, format: string): Promise<Uint8Array> {
-  const download = await api.getDownloadUrl(jobId, format)
-  const urls = [download.url, download.proxy_url].filter((url): url is string => !!url)
-  let lastError: unknown
-  for (const url of urls) {
-    try {
-      const response: any = await Zotero.HTTP.request("GET", url, withPluginIdentity(url, {
-        responseType: "arraybuffer",
-      }))
-      return new Uint8Array(response.response)
-    } catch (error) {
-      lastError = error
-    }
-  }
-  throw lastError || new Error(getString("output-download-failed"))
-}
-
 function siblingAttachmentNames(source: Zotero.Item): string[] {
   const parent = source.parentItem
   if (!parent) return []
@@ -726,7 +709,7 @@ async function importOutput(
   output: OutputItem,
   incomplete: boolean,
 ): Promise<string> {
-  const bytes = await downloadOutput(task.jobId, output.format)
+  const bytes = await api.downloadOutput(task.jobId, output.format)
   const baseName = outputBaseName(task.originalName, output.format, task.options.targetLanguage)
   const version =
     task.duplicateChoice === "version"
