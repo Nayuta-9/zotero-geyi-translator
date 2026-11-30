@@ -89,12 +89,16 @@ const relayRequests: MockRelayXHR[] = []
 
 class MockRelayXHR {
   upload = { onprogress: null as ((event: { loaded: number }) => void) | null }
+  onprogress?: ((event: { loaded: number }) => void) | null
+  timeout = 0
+  ontimeout?: () => void
   status = 0
   response?: ArrayBuffer
   getResponseHeader: (name: string) => string | null = () => null
   onload?: () => void
   onerror?: () => void
   onabort?: () => void
+  private timeoutTimer?: ReturnType<typeof setTimeout>
   private method = ""
   private url = ""
 
@@ -105,18 +109,24 @@ class MockRelayXHR {
 
   send(body?: Uint8Array) {
     relayRequests.push(this)
+    if (this.timeout) this.timeoutTimer = setTimeout(() => this.ontimeout?.(), this.timeout)
     void request(this.method, this.url, { headers: {}, body }).then((response) => {
+      clearTimeout(this.timeoutTimer)
       this.status = response.status
       this.response = response.response
       if (response.getResponseHeader) this.getResponseHeader = response.getResponseHeader
       this.onload?.()
     }, (error: unknown) => {
+      clearTimeout(this.timeoutTimer)
       if (error instanceof CancelledException) this.onabort?.()
       else this.onerror?.()
     })
   }
 
-  abort = vi.fn(() => this.onabort?.())
+  abort = vi.fn(() => {
+    clearTimeout(this.timeoutTimer)
+    this.onabort?.()
+  })
 }
 
 beforeEach(() => {
@@ -566,8 +576,7 @@ describe("domestic relay uploads", () => {
 
   async function finishUpload() {
     const completed = expect(api.createTranslation(relayFile, opts)).resolves.toEqual(job)
-    await vi.runAllTimersAsync()
-    await completed
+    await Promise.all([vi.runAllTimersAsync(), completed])
   }
 
   it.each([4, 5])("preserves the direct route when size is at or below threshold %i", async (size) => {
@@ -674,6 +683,112 @@ describe("domestic relay uploads", () => {
       `PUT ${partUrl(3)}`, `GET ${relayUrl}/status`, `PUT ${partUrl(3)}`,
       `GET ${relayUrl}/status`, `PUT ${partUrl(3)}`, `DELETE ${relayUrl}`,
     ])
+    expectProxyFallback()
+  })
+
+  function mockUploadedRelayParts() {
+    return setupRelay().mockResolvedValueOnce(partUrls(1, 2, 3))
+      .mockResolvedValueOnce(partReply(1)).mockResolvedValueOnce(partReply(2)).mockResolvedValueOnce(partReply(3))
+  }
+
+  it.each([0, 429, 503])("retries relay status after HTTP %i during part reconciliation", async (status) => {
+    setupRelay().mockResolvedValueOnce(partUrls(1, 2, 3))
+      .mockResolvedValueOnce(partReply(1)).mockResolvedValueOnce(partReply(2))
+      .mockResolvedValueOnce(reply(null, 503))
+      .mockResolvedValueOnce(reply(null, status))
+      .mockResolvedValueOnce(reply({ status: "uploading", uploaded_parts: [{ part_number: 3, etag: '"part-3"' }] }))
+      .mockResolvedValueOnce(reply({ status: "copying" }, 202))
+      .mockResolvedValueOnce(reply({ status: "copied" }))
+      .mockResolvedValueOnce(reply(job))
+
+    await finishUpload()
+    expect(requestedRoutes().slice(5)).toEqual([
+      `PUT ${partUrl(3)}`, `GET ${relayUrl}/status`, `GET ${relayUrl}/status`,
+      `POST ${relayUrl}/complete`, `GET ${relayUrl}/status`, `POST ${base}/translations`,
+    ])
+    expectSubmission()
+  })
+
+  it("recovers a lost complete response through relay status", async () => {
+    mockUploadedRelayParts().mockRejectedValueOnce(new Error("Connection reset"))
+      .mockResolvedValueOnce(reply({ status: "copying" }))
+      .mockResolvedValueOnce(reply({ status: "copied" }))
+      .mockResolvedValueOnce(reply(job))
+
+    await finishUpload()
+    expect(requestedRoutes().slice(6)).toEqual([
+      `POST ${relayUrl}/complete`, `GET ${relayUrl}/status`,
+      `GET ${relayUrl}/status`, `POST ${base}/translations`,
+    ])
+    expectSubmission()
+  })
+
+  it("allows status retries after a complete timeout and two status timeouts", async () => {
+    const timeOut = async (_method: string, _url: string, { timeout }: { timeout?: number }) => {
+      await Zotero.Promise.delay(timeout ?? 30_000)
+      throw new Error("Request timed out")
+    }
+    mockUploadedRelayParts()
+      .mockImplementationOnce(timeOut)
+      .mockImplementationOnce(timeOut)
+      .mockImplementationOnce(timeOut)
+      .mockResolvedValueOnce(reply({ status: "copying" }))
+      .mockResolvedValueOnce(reply({ status: "copied" }))
+      .mockResolvedValueOnce(reply(job))
+
+    await finishUpload()
+    expect(requestedRoutes().slice(6)).toEqual([
+      `POST ${relayUrl}/complete`, ...Array(4).fill(`GET ${relayUrl}/status`), `POST ${base}/translations`,
+    ])
+    expectSubmission()
+  })
+
+  it("falls back after three status retries during copy polling", async () => {
+    mockUploadedRelayParts().mockResolvedValueOnce(reply({ status: "copying" }, 202))
+    for (let attempt = 0; attempt < 4; attempt++) request.mockResolvedValueOnce(reply(null, 503))
+    mockProxyFallback()
+
+    await finishUpload()
+    expect(requestedRoutes().slice(7, -fallbackRoutes.length)).toEqual(Array(4).fill(`GET ${relayUrl}/status`))
+    expectProxyFallback()
+  })
+
+  it("retries complete once when status confirms every part is present", async () => {
+    const parts = [1, 2, 3].map((part_number) => ({ part_number, etag: `"part-${part_number}"` }))
+    mockUploadedRelayParts().mockResolvedValueOnce(reply(null, 503))
+      .mockResolvedValueOnce(reply({ status: "uploading", uploaded_parts: parts }))
+      .mockResolvedValueOnce(reply({ status: "copying" }, 202))
+      .mockResolvedValueOnce(reply({ status: "copied" }))
+      .mockResolvedValueOnce(reply(job))
+
+    await finishUpload()
+    expect(requestedRoutes().slice(6)).toEqual([
+      `POST ${relayUrl}/complete`, `GET ${relayUrl}/status`, `POST ${relayUrl}/complete`,
+      `GET ${relayUrl}/status`, `POST ${base}/translations`,
+    ])
+    expectSubmission()
+  })
+
+  it.each(["status", "complete"])("falls back immediately on a non-transient %s error", async (endpoint) => {
+    mockUploadedRelayParts().mockResolvedValueOnce(
+      endpoint === "status" ? reply({ status: "copying" }, 202) : reply(null, 403),
+    )
+    if (endpoint === "status") request.mockResolvedValueOnce(reply(null, 403))
+    mockProxyFallback()
+
+    await finishUpload()
+    expect(requestedRoutes().slice(6, -fallbackRoutes.length)).toEqual([
+      `POST ${relayUrl}/complete`, ...(endpoint === "status" ? [`GET ${relayUrl}/status`] : []),
+    ])
+    expectProxyFallback()
+  })
+
+  it("validates both probe URLs before starting either PUT", async () => {
+    setupRelay().mockResolvedValueOnce(partUrls(1, 3))
+    mockProxyFallback()
+
+    await finishUpload()
+    expect(relayRequests).toHaveLength(0)
     expectProxyFallback()
   })
 
@@ -819,6 +934,73 @@ describe("output downloads", () => {
   const proxyOutput = "https://proxy.example.test/output.pdf"
   const linkEndpoint = `${base}/translations/job-1/outputs/pdf`
   const bytes = new Uint8Array([1, 2, 3])
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.stubGlobal("ChromeUtils", { importESModule: () => ({ setTimeout, clearTimeout }) })
+  })
+
+  it("downloads from the relay beyond 30 seconds while bytes keep arriving", async () => {
+    request.mockResolvedValueOnce(reply({ relay_url: relayOutput, url: outputUrl, proxy_url: proxyOutput }))
+      .mockImplementationOnce(async () => {
+        await Zotero.Promise.delay(45_000)
+        return { status: 200, response: bytes.buffer }
+      })
+      .mockResolvedValue({ status: 200, response: new Uint8Array([9]).buffer })
+
+    const completed = expect(api.downloadOutput("job-1", "pdf")).resolves.toEqual(bytes)
+    await vi.advanceTimersByTimeAsync(20_000)
+    const [xhr] = relayRequests
+    xhr.onprogress?.({ loaded: 1 })
+    await vi.advanceTimersByTimeAsync(20_000)
+    xhr.onprogress?.({ loaded: 2 })
+    await vi.advanceTimersByTimeAsync(5_000)
+    await completed
+    expect(xhr.abort).not.toHaveBeenCalled()
+    expect(requestedRoutes()).toEqual([`GET ${linkEndpoint}`, `GET ${relayOutput}`])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it("aborts after 30 seconds without new bytes and falls back in URL order", async () => {
+    request.mockResolvedValueOnce(reply({ relay_url: relayOutput, url: outputUrl, proxy_url: proxyOutput }))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockRejectedValueOnce(new Error("Origin download failed"))
+      .mockResolvedValueOnce({ status: 200, response: bytes.buffer })
+
+    const completed = expect(api.downloadOutput("job-1", "pdf")).resolves.toEqual(bytes)
+    await vi.advanceTimersByTimeAsync(20_000)
+    const [xhr] = relayRequests
+    xhr.onprogress?.({ loaded: 1 })
+    await vi.advanceTimersByTimeAsync(29_999)
+    xhr.onprogress?.({ loaded: 1 })
+    expect(requestedRoutes()).toEqual([`GET ${linkEndpoint}`, `GET ${relayOutput}`])
+    await vi.advanceTimersByTimeAsync(1)
+    await completed
+    expect(xhr.abort).toHaveBeenCalledOnce()
+    expect(requestedRoutes().slice(2)).toEqual([`GET ${outputUrl}`, `GET ${proxyOutput}`])
+    expect(request.mock.calls.slice(2).map(([, , options]) => options.timeout)).toEqual([undefined, undefined])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it("falls back at the 30-minute download cap even with ongoing progress", async () => {
+    request.mockResolvedValueOnce(reply({ relay_url: relayOutput, url: outputUrl }))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce({ status: 200, response: bytes.buffer })
+
+    const completed = expect(api.downloadOutput("job-1", "pdf")).resolves.toEqual(bytes)
+    await vi.advanceTimersByTimeAsync(0)
+    const [xhr] = relayRequests
+    for (let loaded = 1; loaded < 90; loaded++) {
+      await vi.advanceTimersByTimeAsync(20_000)
+      xhr.onprogress?.({ loaded })
+    }
+    await vi.advanceTimersByTimeAsync(19_999)
+    expect(requestedRoutes().at(-1)).toBe(`GET ${relayOutput}`)
+    await vi.advanceTimersByTimeAsync(1)
+    await completed
+    expect(requestedRoutes().at(-1)).toBe(`GET ${outputUrl}`)
+    expect(vi.getTimerCount()).toBe(0)
+  })
 
   it.each<{ relay?: string | null; failures: string[]; order: string[] }>([
     { relay: relayOutput, failures: [], order: [relayOutput] },

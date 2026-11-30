@@ -21,8 +21,9 @@ const PROXY_CHUNK_RETRY_DELAYS_MS = [1_000, 3_000]
 const RELAY_STALL_MS = 30_000
 const RELAY_COPY_TIMEOUT_MS = 10 * 60_000
 const RELAY_PART_RETRY_DELAYS_MS = [500, 1_000]
+const RELAY_STATUS_RETRY_DELAYS_MS = [250, 500, 1_000]
 const RELAY_API_TIMEOUT_MS = 15_000
-const RELAY_DOWNLOAD_TIMEOUT_MS = 30_000
+const RELAY_DOWNLOAD_CAP_MS = 30 * 60_000
 
 export class ApiError extends Error {
   status: number
@@ -313,19 +314,34 @@ function requestRelayObject(
   body?: Uint8Array,
   observe?: (xhr: XMLHttpRequest) => void,
 ): Promise<XMLHttpRequest> {
-  // Use privileged Gecko XHR as in the GCS path. Zotero.HTTP adds a default
-  // Content-Type to PUT bodies and logs query strings, which include OSS signatures.
+  // The GCS path uses Zotero.HTTP. Use privileged Gecko XHR for OSS to avoid
+  // its default PUT Content-Type and query logging, which could expose signatures.
   const XHR = relayXHR ??= (Components.utils.Sandbox(
     Services.scriptSecurityManager.getSystemPrincipal(),
     { wantGlobalProperties: ["XMLHttpRequest"] },
   ) as { XMLHttpRequest: PrivilegedXHR }).XMLHttpRequest
-  return new Promise((resolve, reject) => {
+  let stopWatchdog: (() => void) | undefined
+  return new Promise<XMLHttpRequest>((resolve, reject) => {
     const xhr = new XHR({ mozAnon: true })
     xhr.mozBackgroundRequest = true
     xhr.open(method, url)
     if (method === "GET") {
       xhr.responseType = "arraybuffer"
-      xhr.timeout = RELAY_DOWNLOAD_TIMEOUT_MS
+      xhr.timeout = RELAY_DOWNLOAD_CAP_MS
+      const { setTimeout, clearTimeout } = zoteroTimers()
+      const abort = () => xhr.abort()
+      let loaded = 0
+      let timer = setTimeout(abort, RELAY_STALL_MS)
+      stopWatchdog = () => {
+        clearTimeout(timer)
+        xhr.onprogress = null
+      }
+      xhr.onprogress = (event) => {
+        if (event.loaded <= loaded) return
+        loaded = event.loaded
+        clearTimeout(timer)
+        timer = setTimeout(abort, RELAY_STALL_MS)
+      }
     }
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) resolve(xhr)
@@ -337,7 +353,29 @@ function requestRelayObject(
     observe?.(xhr)
     const bytes = body?.buffer instanceof ArrayBuffer ? body as Uint8Array<ArrayBuffer> : body && new Uint8Array(body)
     xhr.send(bytes)
-  })
+  }).finally(() => stopWatchdog?.())
+}
+
+function isTransientRelayError(error: unknown): boolean {
+  return error instanceof ApiError &&
+    (error.status === 0 || error.status === 429 || (error.status >= 500 && error.status < 600))
+}
+
+async function readRelayStatus(
+  requestStatus: (timeout: number) => Promise<RelayStatus>,
+  deadline = Infinity,
+): Promise<RelayStatus> {
+  for (let attempt = 0; ; attempt++) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw new Error("Relay copy timed out")
+    try {
+      return await requestStatus(Math.min(RELAY_API_TIMEOUT_MS, remaining))
+    } catch (error) {
+      const delay = RELAY_STATUS_RETRY_DELAYS_MS[attempt]
+      if (!isTransientRelayError(error) || delay === undefined || delay >= deadline - Date.now()) throw error
+      await Zotero.Promise.delay(delay)
+    }
+  }
 }
 
 async function uploadRelayParts(
@@ -349,15 +387,21 @@ async function uploadRelayParts(
   const { setTimeout, clearTimeout } = zoteroTimers()
   const active = new Set<XMLHttpRequest>()
   let stopped = false
+  let activeParts = 0
   let timer: number | undefined
   let resetWatchdog!: () => void
+  function clearWatchdog() {
+    if (timer !== undefined) clearTimeout(timer)
+    timer = undefined
+  }
   const watchdog = new Promise<never>((_, reject) => {
     resetWatchdog = () => {
-      if (timer !== undefined) clearTimeout(timer)
-      timer = setTimeout(() => reject(new Error("Relay upload stalled")), RELAY_STALL_MS)
+      clearWatchdog()
+      if (activeParts > 0) {
+        timer = setTimeout(() => reject(new Error("Relay upload stalled")), RELAY_STALL_MS)
+      }
     }
   })
-  resetWatchdog()
 
   async function track<T>(
     send: (observe: (xhr: XMLHttpRequest) => void) => Promise<T>,
@@ -365,6 +409,8 @@ async function uploadRelayParts(
   ): Promise<T> {
     if (stopped) throw new Error("Relay upload stopped")
     let xhr: XMLHttpRequest | undefined
+    // Control requests have their own timeouts. Only active PUTs need the idle watchdog.
+    if (progress && ++activeParts === 1) resetWatchdog()
     try {
       return await send((request) => {
         xhr = request
@@ -376,16 +422,22 @@ async function uploadRelayParts(
         active.delete(xhr)
         if (progress) xhr.upload.onprogress = null
       }
+      if (progress && --activeParts === 0) clearWatchdog()
     }
   }
 
-  function control<T>(method: string, path: string, body?: object): Promise<T> {
+  function control<T>(method: string, path: string, body?: object, timeout?: number): Promise<T> {
     return track((requestObserver) => requestJSON(method, `${url}${path}`, {
       headers,
       body: body && JSON.stringify(body),
       singleAttempt: true,
       requestObserver,
+      timeout,
     }))
+  }
+
+  function status(): Promise<RelayStatus> {
+    return readRelayStatus((timeout) => control("GET", "/status", undefined, timeout))
   }
 
   async function transfer(): Promise<void> {
@@ -419,13 +471,35 @@ async function uploadRelayParts(
       recordProgress(part, partSize(part))
     }
 
+    function uploadedParts(status: RelayStatus): RelayPart[] {
+      return (status.uploaded_parts ?? []).filter(({ part_number, etag }) =>
+        Number.isInteger(part_number) && part_number >= 1 && part_number <= partCount && etag,
+      )
+    }
+
     async function reconcile(): Promise<void> {
-      const status = await control<RelayStatus>("GET", "/status")
-      if (status.status !== "uploading") throw new Error("Relay upload is no longer accepting parts")
-      for (const { part_number, etag } of status.uploaded_parts ?? []) {
-        if (Number.isInteger(part_number) && part_number >= 1 && part_number <= partCount &&
-            etag && !etags.has(part_number)) {
-          recordPart(part_number, etag)
+      const current = await status()
+      if (current.status !== "uploading") throw new Error("Relay upload is no longer accepting parts")
+      for (const { part_number, etag } of uploadedParts(current)) {
+        if (!etags.has(part_number)) recordPart(part_number, etag)
+      }
+    }
+
+    async function complete(parts: RelayPart[]): Promise<void> {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const result = await control<RelayStatus>("POST", "/complete", { parts })
+          if (result.status === "failed") throw new Error("Relay copy failed")
+          return
+        } catch (error) {
+          if (!isTransientRelayError(error)) throw error
+          const current = await status()
+          if (current.status === "copying" || current.status === "copied") return
+          if (attempt > 0 || current.status !== "uploading") throw error
+
+          const confirmed = new Map(uploadedParts(current).map(({ part_number, etag }) => [part_number, etag]))
+          if (confirmed.size !== partCount) throw error
+          parts = parts.map(({ part_number }) => ({ part_number, etag: confirmed.get(part_number)! }))
         }
       }
     }
@@ -465,36 +539,33 @@ async function uploadRelayParts(
         "POST", "/part-urls", { part_numbers: batch },
       )
       const signedUrls = new Map(urls.map(({ part_number, url: signedUrl }) => [part_number, signedUrl]))
-      const signedUrlFor = (part: number): string => {
+      const signedParts = batch.map((part) => {
         const signedUrl = signedUrls.get(part)
         if (!signedUrl) throw new Error("Missing relay part URL")
-        return signedUrl
-      }
-      const firstParts = offset === 0 ? batch.splice(0, 2) : []
+        return { part, signedUrl }
+      })
+      const firstParts = offset === 0 ? signedParts.splice(0, 2) : []
       if (firstParts.length) {
-        await Promise.all(firstParts.map((part) => put(part, signedUrlFor(part))))
+        await Promise.all(firstParts.map(({ part, signedUrl }) => put(part, signedUrl)))
         // Check for a lost PUT response before giving up on the first two parts.
-        if (firstParts.length === 2 && !firstParts.some((part) => etags.has(part))) {
+        if (firstParts.length === 2 && !firstParts.some(({ part }) => etags.has(part))) {
           await reconcile()
-          if (!firstParts.some((part) => etags.has(part))) throw new Error("Relay probe failed")
+          if (!firstParts.some(({ part }) => etags.has(part))) throw new Error("Relay probe failed")
         }
-        await Promise.all(firstParts.map((part) => uploadPart(part, signedUrlFor(part), true)))
+        await Promise.all(firstParts.map(({ part, signedUrl }) => uploadPart(part, signedUrl, true)))
       }
-      for (let i = 0; i < batch.length; i += 3) {
-        await Promise.all(batch.slice(i, i + 3).map((part) => uploadPart(part, signedUrlFor(part), false)))
+      for (let i = 0; i < signedParts.length; i += 3) {
+        await Promise.all(signedParts.slice(i, i + 3).map(({ part, signedUrl }) => uploadPart(part, signedUrl, false)))
       }
     }
-    const status = await control<RelayStatus>("POST", "/complete", {
-      parts: partNumbers.map((part_number) => ({ part_number, etag: etags.get(part_number)! })),
-    })
-    if (status.status === "failed") throw new Error("Relay copy failed")
+    await complete(partNumbers.map((part_number) => ({ part_number, etag: etags.get(part_number)! })))
   }
 
   try {
     await Promise.race([watchdog, transfer()])
   } finally {
     stopped = true
-    if (timer !== undefined) clearTimeout(timer)
+    clearWatchdog()
     for (const xhr of active) xhr.abort()
   }
 }
@@ -503,19 +574,12 @@ async function waitForRelayCopy(url: string, headers: Record<string, string>): P
   const deadline = Date.now() + RELAY_COPY_TIMEOUT_MS
   for (let interval = 2_000; Date.now() < deadline; interval = Math.min(interval + 1_000, 5_000)) {
     await Zotero.Promise.delay(Math.min(interval, deadline - Date.now()))
-    const remaining = deadline - Date.now()
-    if (remaining <= 0) break
-    let status: RelayStatus
-    try {
-      status = await requestJSON("GET", `${url}/status`, {
-        headers,
-        singleAttempt: true,
-        timeout: Math.min(remaining, RELAY_API_TIMEOUT_MS),
-      })
-    } catch (error) {
-      if (error instanceof ApiError && (error.status === 0 || error.status === 429 || error.status >= 500)) continue
-      throw error
-    }
+    if (Date.now() >= deadline) break
+    const status = await readRelayStatus((timeout) => requestJSON("GET", `${url}/status`, {
+      headers,
+      singleAttempt: true,
+      timeout,
+    }), deadline)
     if (status.status === "copied" && Date.now() < deadline) return
     if (status.status === "failed") throw new Error("Relay copy failed")
   }
