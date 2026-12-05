@@ -1,4 +1,5 @@
 import { clearCredentials, getCredentials } from "../modules/auth"
+import { rememberEdgeFallback, rememberEdgeSuccess, shouldSkipEdge } from "./edge-session"
 import { withPluginIdentity } from "./http"
 import { getString } from "./locale"
 
@@ -6,8 +7,8 @@ import { getString } from "./locale"
 // the auth flow in modules/auth. Requests use Zotero.HTTP.request, which is
 // exempt from web CORS. Its body accepts only string | Uint8Array, so FormData
 // is unavailable. Reserve the file, upload raw bytes, then create the job with
-// a form-urlencoded request. The reservation can offer a domestic relay for
-// large files. Otherwise use direct upload or the chunked proxy.
+// a form-urlencoded request. For large files, the reservation can offer edge
+// and domestic relays before the direct upload or chunked proxy.
 
 const GCS_UPLOAD_STALL_MS = 30_000
 const GCS_FINALIZE_STALL_MS = 120_000
@@ -24,6 +25,8 @@ const RELAY_PART_RETRY_DELAYS_MS = [500, 1_000]
 const RELAY_STATUS_RETRY_DELAYS_MS = [250, 500, 1_000]
 const RELAY_API_TIMEOUT_MS = 15_000
 const RELAY_DOWNLOAD_CAP_MS = 30 * 60_000
+const EDGE_CHUNK_ATTEMPTS = 3
+const EDGE_MAX_CHUNK_BYTES = 16 * 1024 * 1024
 
 export class ApiError extends Error {
   status: number
@@ -124,13 +127,29 @@ interface UploadFile {
   name: string
   bytes: Uint8Array
   contentType: string
+  attachmentId?: number
 }
 
 interface UploadTarget {
   upload_id: string
   upload_url: string
   transfer_route?: "direct" | "proxied"
+  edge?: { upload_threshold_bytes: number }
   relay?: { upload_threshold_bytes: number }
+}
+
+interface EdgeUploadSession {
+  upload_url: string
+  chunk_bytes: number
+  expires_at: string
+}
+
+interface DownloadTarget {
+  url: string
+  filename: string
+  proxy_url?: string | null
+  relay_url?: string | null
+  edge_url?: string | null
 }
 
 interface RelaySession {
@@ -179,11 +198,13 @@ function authHeaders(key: string): Record<string, string> {
 function parseErrorDetail(text: string | undefined): { message?: string; code?: string } {
   if (!text) return {}
   try {
-    const detail = JSON.parse(text)?.detail
-    if (typeof detail === "string") return { message: detail }
+    const payload = JSON.parse(text)
+    const detail = payload?.detail
     return {
-      message: typeof detail?.message === "string" ? detail.message : undefined,
-      code: typeof detail?.code === "string" ? detail.code : undefined,
+      message: typeof detail === "string" ? detail :
+        typeof detail?.message === "string" ? detail.message : undefined,
+      code: typeof payload?.code === "string" ? payload.code :
+        typeof detail?.code === "string" ? detail.code : undefined,
     }
   } catch {
     return {}
@@ -306,17 +327,18 @@ function uploadQuery(file: UploadFile): string {
 type PrivilegedXHR = new (options: { mozAnon: boolean }) =>
   XMLHttpRequest & { mozBackgroundRequest: boolean }
 
-let relayXHR: PrivilegedXHR | undefined
+let privilegedXHR: PrivilegedXHR | undefined
 
 function requestRelayObject(
   method: "GET" | "PUT",
   url: string,
   body?: Uint8Array,
   observe?: (xhr: XMLHttpRequest) => void,
+  contentRange?: string,
 ): Promise<XMLHttpRequest> {
-  // The GCS path uses Zotero.HTTP. Use privileged Gecko XHR for OSS to avoid
-  // its default PUT Content-Type and query logging, which could expose signatures.
-  const XHR = relayXHR ??= (Components.utils.Sandbox(
+  // Signed relay URLs use system-principal XHR to avoid default PUT headers
+  // and query logging by Zotero.HTTP.
+  const XHR = privilegedXHR ??= (Components.utils.Sandbox(
     Services.scriptSecurityManager.getSystemPrincipal(),
     { wantGlobalProperties: ["XMLHttpRequest"] },
   ) as { XMLHttpRequest: PrivilegedXHR }).XMLHttpRequest
@@ -325,6 +347,7 @@ function requestRelayObject(
     const xhr = new XHR({ mozAnon: true })
     xhr.mozBackgroundRequest = true
     xhr.open(method, url)
+    if (contentRange !== undefined) xhr.setRequestHeader("Content-Range", contentRange)
     if (method === "GET") {
       xhr.responseType = "arraybuffer"
       xhr.timeout = RELAY_DOWNLOAD_CAP_MS
@@ -344,7 +367,7 @@ function requestRelayObject(
       }
     }
     xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) resolve(xhr)
+      if (contentRange !== undefined || (xhr.status >= 200 && xhr.status < 300)) resolve(xhr)
       else reject(new ApiError(xhr.status, `HTTP ${xhr.status}`))
     }
     xhr.onerror = () => reject(new Error("Relay transfer failed"))
@@ -354,6 +377,143 @@ function requestRelayObject(
     const bytes = body?.buffer instanceof ArrayBuffer ? body as Uint8Array<ArrayBuffer> : body && new Uint8Array(body)
     xhr.send(bytes)
   }).finally(() => stopWatchdog?.())
+}
+
+function edgeCommittedOffset(xhr: XMLHttpRequest, total: number, end: number, start: number): number {
+  if (xhr.status === 200 || xhr.status === 201) {
+    if (end === total) return total
+    throw new Error("Edge upload completed before the last chunk")
+  }
+  if (xhr.status !== 308) throw new ApiError(xhr.status, `HTTP ${xhr.status}`)
+  const range = xhr.getResponseHeader("Range")
+  const match = /^bytes=0-(\d+)$/i.exec(range ?? "")
+  const committed = range === null ? 0 : match ? Number(match[1]) + 1 : NaN
+  if (!Number.isSafeInteger(committed) || committed < start || committed > end || committed >= total) {
+    throw new Error("Invalid edge upload Range")
+  }
+  return committed
+}
+
+async function uploadEdgeChunks(
+  { upload_url, chunk_bytes }: EdgeUploadSession,
+  file: UploadFile,
+  report: UploadProgress,
+): Promise<void> {
+  const { setTimeout, clearTimeout } = zoteroTimers()
+  const total = file.bytes.length
+  let active: XMLHttpRequest | undefined
+  let stalled = false
+  let timer: number | undefined
+  let resetWatchdog!: () => void
+  const watchdog = new Promise<never>((_, reject) => {
+    resetWatchdog = () => {
+      if (timer !== undefined) clearTimeout(timer)
+      timer = setTimeout(() => {
+        stalled = true
+        reject(new Error("Edge upload stalled"))
+        active?.abort()
+      }, RELAY_STALL_MS)
+    }
+  })
+
+  async function put(range: string, body?: Uint8Array, offset = 0): Promise<XMLHttpRequest> {
+    try {
+      return await requestRelayObject("PUT", upload_url, body, (xhr) => {
+        active = xhr
+        let loaded = 0
+        xhr.upload.onprogress = (event) => {
+          if (!body || event.loaded <= loaded) return
+          loaded = event.loaded
+          resetWatchdog()
+          report(offset + loaded)
+        }
+      }, range)
+    } finally {
+      if (active) active.upload.onprogress = null
+      active = undefined
+    }
+  }
+
+  async function transfer() {
+    let offset = 0
+    while (offset < total) {
+      const chunkEnd = Math.min(offset + chunk_bytes, total)
+      let queryStatus = false
+      for (let attempt = 1; offset < chunkEnd; attempt++) {
+        if (stalled) return
+        const start = offset
+        const end = Math.min(start + chunk_bytes, total)
+        if (!queryStatus) {
+          try {
+            offset = edgeCommittedOffset(
+              await put(`bytes ${start}-${end - 1}/${total}`, file.bytes.subarray(start, end), start),
+              total, end, start,
+            )
+          } catch (error) {
+            if (stalled || start === 0) throw error
+            queryStatus = true
+          }
+        }
+        if (queryStatus) {
+          // Ask GCS which bytes it committed before resending a failed chunk.
+          try {
+            offset = edgeCommittedOffset(await put(`bytes */${total}`), total, end, start)
+            queryStatus = false
+          } catch (error) {
+            if (stalled) throw error
+          }
+        }
+        if (offset > start) resetWatchdog()
+        report(offset)
+        if (offset >= chunkEnd) break
+        if (attempt >= EDGE_CHUNK_ATTEMPTS) throw new Error("Edge upload retries exhausted")
+        await Zotero.Promise.delay(1_000 * 2 ** (attempt - 1))
+      }
+    }
+  }
+
+  resetWatchdog()
+  try {
+    await Promise.race([watchdog, transfer()])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+async function tryEdgeUpload(
+  uploadEndpoint: string,
+  key: string,
+  file: UploadFile,
+  report: UploadProgress,
+): Promise<boolean> {
+  let sessionGranted = false
+  try {
+    const session: EdgeUploadSession = await requestJSON("POST", `${uploadEndpoint}/edge`, {
+      headers: { ...authHeaders(key), "Content-Type": "application/json" },
+      body: JSON.stringify({
+        file_size: file.bytes.length,
+        content_type: file.contentType || "application/octet-stream",
+      }),
+      singleAttempt: true,
+      timeout: RELAY_STALL_MS,
+    })
+    sessionGranted = true
+    if (!session?.upload_url || !Number.isSafeInteger(session.chunk_bytes) ||
+        session.chunk_bytes <= 0 || session.chunk_bytes > EDGE_MAX_CHUNK_BYTES) {
+      throw new Error("Invalid edge upload session")
+    }
+    await uploadEdgeChunks(session, file, report)
+  } catch (error) {
+    const initConflict = !sessionGranted && error instanceof ApiError && error.status === 409
+    if (initConflict && error.code !== "upload_already_complete") return false
+    if (!initConflict) {
+      const fileKey = file.attachmentId ?? uploadEndpoint
+      rememberEdgeFallback(JSON.stringify(["upload", fileKey]))
+      return false
+    }
+  }
+  rememberEdgeSuccess()
+  return true
 }
 
 function isTransientRelayError(error: unknown): boolean {
@@ -782,14 +942,17 @@ export const api = {
     let target = await reserve()
 
     // 2. Upload the raw bytes.
-    if (target.relay && file.bytes.length > target.relay.upload_threshold_bytes) {
-      let reportedBytes = 0
-      const reportProgress: UploadProgress = (bytes) => {
-        if (bytes <= reportedBytes) return
-        reportedBytes = bytes
-        onUploadProgress?.(bytes)
-      }
-      const relayUrl = `${base}/uploads/${encodeURIComponent(target.upload_id)}/relay`
+    let reportedBytes = 0
+    const reportProgress: UploadProgress = (bytes) => {
+      if (bytes <= reportedBytes) return
+      reportedBytes = bytes
+      onUploadProgress?.(bytes)
+    }
+    const uploadEndpoint = `${base}/uploads/${encodeURIComponent(target.upload_id)}`
+    const uploadedAtEdge = target.edge && file.bytes.length > target.edge.upload_threshold_bytes &&
+      !shouldSkipEdge() && await tryEdgeUpload(uploadEndpoint, key, file, reportProgress)
+    if (!uploadedAtEdge && target.relay && file.bytes.length > target.relay.upload_threshold_bytes) {
+      const relayUrl = `${uploadEndpoint}/relay`
       if (!(await tryRelayUpload(relayUrl, key, file, reportProgress))) {
         // The backend refuses to create a job from a reservation whose relay
         // row was cancelled or failed, so the proxy fallback always starts
@@ -797,7 +960,8 @@ export const api = {
         target = await reserve()
         await uploadViaProxy(base, key, target.upload_id, file, reportProgress)
       }
-    } else if (target.transfer_route === "proxied" || !(await tryDirectUpload(target.upload_url, file))) {
+    } else if (!uploadedAtEdge &&
+        (target.transfer_route === "proxied" || !(await tryDirectUpload(target.upload_url, file)))) {
       await uploadViaProxy(base, key, target.upload_id, file)
     }
 
@@ -848,7 +1012,7 @@ export const api = {
   async getDownloadUrl(
     jobId: string,
     fmt: string,
-  ): Promise<{ url: string; filename: string; proxy_url?: string | null; relay_url?: string | null }> {
+  ): Promise<DownloadTarget> {
     const { key, base } = requireCreds()
     return requestJSON("GET", `${base}/translations/${jobId}/outputs/${fmt}`, {
       headers: authHeaders(key),
@@ -856,8 +1020,19 @@ export const api = {
   },
 
   async downloadOutput(jobId: string, format: string): Promise<Uint8Array> {
-    const { relay_url, url, proxy_url } = await api.getDownloadUrl(jobId, format)
+    const { edge_url, relay_url, url, proxy_url } = await api.getDownloadUrl(jobId, format)
     let lastError: unknown
+    if (edge_url && !shouldSkipEdge()) {
+      try {
+        const response = await requestRelayObject("GET", edge_url)
+        const bytes = new Uint8Array(response.response)
+        rememberEdgeSuccess()
+        return bytes
+      } catch (error) {
+        rememberEdgeFallback(JSON.stringify(["download", jobId, format]))
+        lastError = error
+      }
+    }
     if (relay_url) {
       try {
         const response = await requestRelayObject("GET", relay_url)

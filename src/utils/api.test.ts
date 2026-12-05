@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { clearCredentials } from "../modules/auth"
 import { config } from "./config"
 import { api, type TranslateOptions } from "./api"
+import { rememberEdgeSuccess, shouldSkipEdge } from "./edge-session"
 import { getString } from "./locale"
 
 const base = "https://example.test/v1"
@@ -72,6 +73,9 @@ function expectSubmission(expectedUploadId = uploadId) {
   expect(new URLSearchParams(String(options.body)).get("upload_id")).toBe(expectedUploadId)
   for (const [, url, { headers }] of request.mock.calls) {
     if (url.startsWith("https://relay.example.test/")) expect(headers).toEqual({})
+    else if (url.startsWith("https://edge.example.test/")) {
+      expect(Object.keys(headers)).toEqual(["Content-Range"])
+    }
     else expect(headers["X-Geyi-Client"]).toBe(config.userAgent)
     expect(headers.Authorization).toBe(url.startsWith(base) ? `Bearer ${key}` : undefined)
   }
@@ -101,16 +105,21 @@ class MockRelayXHR {
   private timeoutTimer?: ReturnType<typeof setTimeout>
   private method = ""
   private url = ""
+  private headers: Record<string, string> = {}
 
   open(method: string, url: string) {
     this.method = method
     this.url = url
   }
 
+  setRequestHeader(name: string, value: string) {
+    this.headers[name] = value
+  }
+
   send(body?: Uint8Array) {
     relayRequests.push(this)
     if (this.timeout) this.timeoutTimer = setTimeout(() => this.ontimeout?.(), this.timeout)
-    void request(this.method, this.url, { headers: {}, body }).then((response) => {
+    void request(this.method, this.url, { headers: this.headers, body }).then((response) => {
       clearTimeout(this.timeoutTimer)
       this.status = response.status
       this.response = response.response
@@ -468,8 +477,8 @@ describe("createTranslation uploads", () => {
   })
 
   it.each([
-    ["zh-CN", "国内中转可用时，大文件优先走中转。文件也可直传云存储或由格译服务器转发。"],
-    ["en-US", "Geyi uses a domestic relay for large files when available. Files can also upload directly to cloud storage or through Geyi’s server."],
+    ["zh-CN", "大文件优先尝试可用的洛杉矶节点，其次尝试国内中转。文件也可直传云存储或由格译服务器转发。"],
+    ["en-US", "For large files, Geyi tries the edge relay first when available, followed by the domestic relay. Files can also upload directly to cloud storage or through Geyi’s server."],
   ])("describes available upload routes in %s settings", (locale, message) => {
     stubZotero(locale)
     expect(getString("pref-upload-strategy")).toBe(message)
@@ -1034,5 +1043,240 @@ describe("output downloads", () => {
     expect(requestedRoutes()).toEqual([`GET ${linkEndpoint}`, ...order.map((url) => `GET ${url}`)])
     expect(request.mock.calls[0][2].headers.Authorization).toBe(`Bearer ${key}`)
     expect(request.mock.calls.slice(1).every(([, , options]) => !options.headers.Authorization)).toBe(true)
+  })
+})
+
+describe("edge relay", () => {
+  const edgeUrl = "https://edge.example.test/upload?sig=test"
+  const edgeOutput = "https://edge.example.test/output?sig=test"
+  const relayOutput = "https://relay.example.test/output"
+  const originOutput = "https://storage.example.test/output"
+  const proxyOutput = "https://proxy.example.test/output"
+  const edgeEndpoint = `${base}/uploads/${encodeURIComponent(uploadId)}/edge`
+  const edgeFile = { ...file, bytes: new Uint8Array([1, 2, 3, 4, 5]) }
+  const linkEndpoint = `${base}/translations/job-1/outputs/pdf`
+  const edgeSession = reply({ upload_url: edgeUrl, chunk_bytes: 2, expires_at: "2026-12-04T00:00:00Z" })
+  const outputLink = reply({ edge_url: edgeOutput, relay_url: relayOutput, url: originOutput, proxy_url: proxyOutput })
+  const output = { status: 200, response: new Uint8Array([1, 2]).buffer }
+
+  function reservation(edgeThreshold?: number, relayThreshold?: number, id = uploadId) {
+    return reply({
+      upload_id: id,
+      upload_url: signedUrl,
+      edge: edgeThreshold === undefined ? undefined : { upload_threshold_bytes: edgeThreshold },
+      relay: relayThreshold === undefined ? undefined : { upload_threshold_bytes: relayThreshold },
+    })
+  }
+
+  function incomplete(last: number) {
+    return { status: 308, getResponseHeader: (name: string) => name === "Range" ? `bytes=0-${last}` : null }
+  }
+
+  async function finishUpload() {
+    const completed = expect(api.createTranslation(edgeFile, opts)).resolves.toEqual(job)
+    await Promise.all([vi.runAllTimersAsync(), completed])
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.stubGlobal("ChromeUtils", { importESModule: () => ({ setTimeout, clearTimeout }) })
+  })
+
+  afterEach(() => {
+    vi.advanceTimersByTime(15 * 60_000)
+    shouldSkipEdge()
+    rememberEdgeSuccess()
+  })
+
+  it.each([undefined, 5, 6])("keeps the existing route with edge threshold %s", async (threshold) => {
+    request.mockResolvedValueOnce(reservation(threshold))
+      .mockResolvedValueOnce({ status: 200 })
+      .mockResolvedValueOnce(reply(job))
+
+    await finishUpload()
+    expect(requestedRoutes()).toEqual([
+      `POST ${base}/uploads`, `PUT ${directUrl}`, `POST ${base}/translations`,
+    ])
+  })
+
+  it("uses the hinted edge only and resumes from the offset returned after a lost chunk response", async () => {
+    request.mockResolvedValueOnce(reservation(4, 3))
+      .mockResolvedValueOnce(edgeSession)
+      .mockResolvedValueOnce(incomplete(1))
+      .mockRejectedValueOnce(new Error("Connection lost"))
+      .mockResolvedValueOnce(incomplete(2))
+      .mockResolvedValueOnce({ status: 201 })
+      .mockResolvedValueOnce(reply(job))
+
+    await finishUpload()
+    expect(requestedRoutes()).toEqual([
+      `POST ${base}/uploads`, `POST ${edgeEndpoint}`,
+      ...Array(4).fill(`PUT ${edgeUrl.split("?")[0]}`), `POST ${base}/translations`,
+    ])
+    expect(JSON.parse(String(request.mock.calls[1][2].body))).toEqual({
+      file_size: 5, content_type: edgeFile.contentType,
+    })
+    expect(request.mock.calls.slice(2, 6).map(([, , { body, headers }]) => [headers, body])).toEqual([
+      [{ "Content-Range": "bytes 0-1/5" }, new Uint8Array([1, 2])],
+      [{ "Content-Range": "bytes 2-3/5" }, new Uint8Array([3, 4])],
+      [{ "Content-Range": "bytes */5" }, undefined],
+      [{ "Content-Range": "bytes 3-4/5" }, new Uint8Array([4, 5])],
+    ])
+    expectSubmission()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it("tries Beijing when the edge endpoint returns 409 edge_unavailable", async () => {
+    const part = "https://relay.example.test/part"
+    request.mockResolvedValueOnce(reservation(4, 3))
+      .mockResolvedValueOnce(reply({ code: "edge_unavailable" }, 409))
+      .mockResolvedValueOnce(reply({ part_bytes: 5, part_count: 1 }))
+      .mockResolvedValueOnce(reply({ urls: [{ part_number: 1, url: part }] }))
+      .mockResolvedValueOnce({ status: 200, getResponseHeader: () => '"part-1"' })
+      .mockResolvedValueOnce(reply({ status: "copying" }, 202))
+      .mockResolvedValueOnce(reply({ status: "copied" }))
+      .mockResolvedValueOnce(reply(job))
+
+    await finishUpload()
+    expect(requestedRoutes()).toEqual([
+      `POST ${base}/uploads`, `POST ${edgeEndpoint}`, `POST ${relayUrl}/init`,
+      `POST ${relayUrl}/part-urls`, `PUT ${part}`, `POST ${relayUrl}/complete`,
+      `GET ${relayUrl}/status`, `POST ${base}/translations`,
+    ])
+    expectSubmission()
+  })
+
+  it("still tries edge on a third file after two 409 edge_unavailable responses", async () => {
+    const ids = [uploadId, "second-reservation", "third-reservation"]
+    for (const [index, id] of ids.entries()) {
+      request.mockResolvedValueOnce(reservation(4, undefined, id))
+        .mockResolvedValueOnce(reply({ code: "edge_unavailable" }, 409))
+        .mockResolvedValueOnce({ status: 200 })
+        .mockResolvedValueOnce(reply(job))
+      await expect(api.createTranslation({ ...edgeFile, attachmentId: index + 1 }, opts)).resolves.toEqual(job)
+      expect(requestedRoutes().slice(-4)).toEqual([
+        `POST ${base}/uploads`, `POST ${base}/uploads/${encodeURIComponent(id)}/edge`,
+        `PUT ${directUrl}`, `POST ${base}/translations`,
+      ])
+    }
+  })
+
+  it("submits the original reservation on 409 upload_already_complete", async () => {
+    request.mockResolvedValueOnce(reservation(4, 3))
+      .mockResolvedValueOnce(reply({ code: "upload_already_complete" }, 409))
+      .mockResolvedValueOnce(reply(job))
+
+    await finishUpload()
+    expect(requestedRoutes()).toEqual([
+      `POST ${base}/uploads`, `POST ${edgeEndpoint}`, `POST ${base}/translations`,
+    ])
+    expectSubmission()
+  })
+
+  it("falls back from a mid-upload edge failure through Beijing to the existing proxy", async () => {
+    const freshId = "fresh"
+    const freshProxy = `${base}/uploads/${freshId}/proxy`
+    request.mockResolvedValueOnce(reservation(4, 3))
+      .mockResolvedValueOnce(edgeSession)
+      .mockResolvedValueOnce(incomplete(1))
+      .mockResolvedValueOnce({ status: 503 })
+      .mockResolvedValueOnce({ status: 503 })
+      .mockResolvedValueOnce({ status: 503 })
+      .mockResolvedValueOnce({ status: 503 })
+      .mockResolvedValueOnce(reply({ detail: { code: "relay_unavailable" } }, 409))
+      .mockResolvedValueOnce({ status: 204 })
+      .mockResolvedValueOnce(reservation(4, 3, freshId))
+      .mockResolvedValueOnce(session(5, "session-1", freshId))
+      .mockResolvedValueOnce(progress(5, true, freshId))
+      .mockResolvedValueOnce(reply(job))
+
+    await finishUpload()
+    expect(requestedRoutes()).toEqual([
+      `POST ${base}/uploads`, `POST ${edgeEndpoint}`, ...Array(5).fill(`PUT ${edgeUrl.split("?")[0]}`),
+      `POST ${relayUrl}/init`, `DELETE ${relayUrl}`, `POST ${base}/uploads`,
+      `POST ${freshProxy}/init`, `PUT ${freshProxy}/chunk`, `POST ${base}/translations`,
+    ])
+    expect(request.mock.calls.slice(4, 7).map(([, , options]) => options.headers["Content-Range"])).toEqual(
+      Array(3).fill("bytes */5"),
+    )
+    expectSubmission(freshId)
+  })
+
+  it("aborts a stalled edge PUT and tries the existing direct upload when Beijing is absent", async () => {
+    request.mockResolvedValueOnce(reservation(4))
+      .mockResolvedValueOnce(edgeSession)
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce({ status: 200 })
+      .mockResolvedValueOnce(reply(job))
+    const completed = expect(api.createTranslation(edgeFile, opts)).resolves.toEqual(job)
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(relayRequests[0].abort).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    await completed
+    expect(relayRequests[0].abort).toHaveBeenCalledOnce()
+    expect(requestedRoutes().slice(-2)).toEqual([`PUT ${directUrl}`, `POST ${base}/translations`])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it("falls back from a stalled edge GET to Beijing, the origin URL, then the proxy", async () => {
+    request.mockResolvedValueOnce(outputLink)
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce({ status: 503 })
+      .mockRejectedValueOnce(new Error("Direct download failed"))
+      .mockResolvedValueOnce(output)
+
+    const completed = expect(api.downloadOutput("job-1", "pdf")).resolves.toEqual(new Uint8Array([1, 2]))
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(requestedRoutes()).toEqual([`GET ${linkEndpoint}`, `GET ${edgeOutput.split("?")[0]}`])
+    await vi.advanceTimersByTimeAsync(1)
+    await completed
+    expect(relayRequests[0].abort).toHaveBeenCalledOnce()
+    expect(requestedRoutes().slice(2)).toEqual([`GET ${relayOutput}`, `GET ${originOutput}`, `GET ${proxyOutput}`])
+    expect(request.mock.calls[1][2].headers).toEqual({})
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it("shares the pause across transfers after two different files fail and retries after 15 minutes", async () => {
+    for (const id of [uploadId, "new-reservation"]) {
+      request.mockResolvedValueOnce(reservation(4, undefined, id))
+        .mockResolvedValueOnce(reply(null, 503))
+        .mockResolvedValueOnce({ status: 200 })
+        .mockResolvedValueOnce(reply(job))
+      await expect(api.createTranslation({ ...edgeFile, attachmentId: 1 }, opts)).resolves.toEqual(job)
+    }
+    expect(requestedRoutes().filter((route) => route.endsWith("/edge"))).toHaveLength(2)
+
+    const download = (id: string) => api.downloadOutput(id, "pdf")
+    async function failAtEdge(id: string) {
+      request.mockResolvedValueOnce(outputLink)
+        .mockResolvedValueOnce({ status: 403 })
+        .mockResolvedValueOnce(output)
+      await download(id)
+    }
+
+    await failAtEdge("job-1")
+    await vi.advanceTimersByTimeAsync(15 * 60_000 - 1)
+    request.mockResolvedValueOnce(outputLink).mockResolvedValueOnce(output)
+    await download("job-2")
+
+    await vi.advanceTimersByTimeAsync(1)
+    request.mockResolvedValueOnce(outputLink).mockResolvedValueOnce(output)
+    await download("job-3")
+    expect(requestedRoutes().slice(8)).toEqual([
+      `GET ${linkEndpoint}`, `GET ${edgeOutput.split("?")[0]}`, `GET ${relayOutput}`,
+      `GET ${base}/translations/job-2/outputs/pdf`, `GET ${relayOutput}`,
+      `GET ${base}/translations/job-3/outputs/pdf`, `GET ${edgeOutput.split("?")[0]}`,
+    ])
+  })
+
+  it("counts repeated failures for one output once and resets the streak on edge success", async () => {
+    for (const [id, status] of [["job-1", 403], ["job-1", 403], ["job-2", 200],
+      ["job-3", 403], ["job-4", 200]] as const) {
+      request.mockResolvedValueOnce(outputLink)
+        .mockResolvedValueOnce({ ...output, status })
+      if (status === 403) request.mockResolvedValueOnce(output)
+      await expect(api.downloadOutput(id, "pdf")).resolves.toEqual(new Uint8Array([1, 2]))
+    }
+    expect(requestedRoutes().filter((route) => route === `GET ${edgeOutput.split("?")[0]}`)).toHaveLength(5)
   })
 })
