@@ -392,7 +392,7 @@ async function runTranslation(
   let job: Job
   try {
     job = await api.createTranslation(
-      { name: `${origName}.pdf`, bytes, contentType: "application/pdf" },
+      { name: `${origName}.pdf`, bytes, contentType: "application/pdf", attachmentId: att.id },
       effectiveOpts,
       (uploaded) => pw.changeLine({ progress: 5 + Math.floor(14 * uploaded / bytes.length) }),
     )
