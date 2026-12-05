@@ -1059,10 +1059,10 @@ describe("edge relay", () => {
   const outputLink = reply({ edge_url: edgeOutput, relay_url: relayOutput, url: originOutput, proxy_url: proxyOutput })
   const output = { status: 200, response: new Uint8Array([1, 2]).buffer }
 
-  function reservation(edgeThreshold?: number, relayThreshold?: number, id = uploadId) {
+  function reservation(edgeThreshold?: number, relayThreshold?: number, id = uploadId, url = signedUrl) {
     return reply({
       upload_id: id,
-      upload_url: signedUrl,
+      upload_url: url,
       edge: edgeThreshold === undefined ? undefined : { upload_threshold_bytes: edgeThreshold },
       relay: relayThreshold === undefined ? undefined : { upload_threshold_bytes: relayThreshold },
     })
@@ -1126,7 +1126,7 @@ describe("edge relay", () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
-  it("tries Beijing when the edge endpoint returns 409 edge_unavailable", async () => {
+  it("tries Beijing with the original reservation after 409 edge_unavailable", async () => {
     const part = "https://relay.example.test/part"
     request.mockResolvedValueOnce(reservation(4, 3))
       .mockResolvedValueOnce(reply({ code: "edge_unavailable" }, 409))
@@ -1174,15 +1174,18 @@ describe("edge relay", () => {
   })
 
   it("falls back from a mid-upload edge failure through Beijing to the existing proxy", async () => {
+    const relayId = "fresh-relay"
+    const freshRelay = `${base}/uploads/${relayId}/relay`
     const freshId = "fresh"
     const freshProxy = `${base}/uploads/${freshId}/proxy`
-    request.mockResolvedValueOnce(reservation(4, 3))
+    request.mockResolvedValueOnce(reservation(4))
       .mockResolvedValueOnce(edgeSession)
       .mockResolvedValueOnce(incomplete(1))
       .mockResolvedValueOnce({ status: 503 })
       .mockResolvedValueOnce({ status: 503 })
       .mockResolvedValueOnce({ status: 503 })
       .mockResolvedValueOnce({ status: 503 })
+      .mockResolvedValueOnce(reservation(4, 3, relayId))
       .mockResolvedValueOnce(reply({ detail: { code: "relay_unavailable" } }, 409))
       .mockResolvedValueOnce({ status: 204 })
       .mockResolvedValueOnce(reservation(4, 3, freshId))
@@ -1193,7 +1196,7 @@ describe("edge relay", () => {
     await finishUpload()
     expect(requestedRoutes()).toEqual([
       `POST ${base}/uploads`, `POST ${edgeEndpoint}`, ...Array(5).fill(`PUT ${edgeUrl.split("?")[0]}`),
-      `POST ${relayUrl}/init`, `DELETE ${relayUrl}`, `POST ${base}/uploads`,
+      `POST ${base}/uploads`, `POST ${freshRelay}/init`, `DELETE ${freshRelay}`, `POST ${base}/uploads`,
       `POST ${freshProxy}/init`, `PUT ${freshProxy}/chunk`, `POST ${base}/translations`,
     ])
     expect(request.mock.calls.slice(4, 7).map(([, , options]) => options.headers["Content-Range"])).toEqual(
@@ -1202,10 +1205,13 @@ describe("edge relay", () => {
     expectSubmission(freshId)
   })
 
-  it("aborts a stalled edge PUT and tries the existing direct upload when Beijing is absent", async () => {
-    request.mockResolvedValueOnce(reservation(4))
+  it("aborts a stalled edge PUT and uses the fresh reservation's direct upload URL", async () => {
+    const freshId = "fresh-direct"
+    const freshDirectUrl = "https://storage.googleapis.com/bucket/fresh.pdf"
+    request.mockResolvedValueOnce(reservation(4, 3))
       .mockResolvedValueOnce(edgeSession)
       .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce(reservation(4, undefined, freshId, `${freshDirectUrl}?X-Goog-Signature=fresh`))
       .mockResolvedValueOnce({ status: 200 })
       .mockResolvedValueOnce(reply(job))
     const completed = expect(api.createTranslation(edgeFile, opts)).resolves.toEqual(job)
@@ -1214,7 +1220,11 @@ describe("edge relay", () => {
     await vi.advanceTimersByTimeAsync(1)
     await completed
     expect(relayRequests[0].abort).toHaveBeenCalledOnce()
-    expect(requestedRoutes().slice(-2)).toEqual([`PUT ${directUrl}`, `POST ${base}/translations`])
+    expect(requestedRoutes()).toEqual([
+      `POST ${base}/uploads`, `POST ${edgeEndpoint}`, `PUT ${edgeUrl.split("?")[0]}`,
+      `POST ${base}/uploads`, `PUT ${freshDirectUrl}`, `POST ${base}/translations`,
+    ])
+    expectSubmission(freshId)
     expect(vi.getTimerCount()).toBe(0)
   })
 
@@ -1238,11 +1248,17 @@ describe("edge relay", () => {
 
   it("shares the pause across transfers after two different files fail and retries after 15 minutes", async () => {
     for (const id of [uploadId, "new-reservation"]) {
+      const freshId = `${id}-fallback`
       request.mockResolvedValueOnce(reservation(4, undefined, id))
         .mockResolvedValueOnce(reply(null, 503))
+        .mockResolvedValueOnce(reservation(4, undefined, freshId))
         .mockResolvedValueOnce({ status: 200 })
         .mockResolvedValueOnce(reply(job))
       await expect(api.createTranslation({ ...edgeFile, attachmentId: 1 }, opts)).resolves.toEqual(job)
+      expect(requestedRoutes().slice(-5)).toEqual([
+        `POST ${base}/uploads`, `POST ${base}/uploads/${encodeURIComponent(id)}/edge`,
+        `POST ${base}/uploads`, `PUT ${directUrl}`, `POST ${base}/translations`,
+      ])
     }
     expect(requestedRoutes().filter((route) => route.endsWith("/edge"))).toHaveLength(2)
 
@@ -1262,20 +1278,20 @@ describe("edge relay", () => {
     await vi.advanceTimersByTimeAsync(1)
     request.mockResolvedValueOnce(outputLink).mockResolvedValueOnce(output)
     await download("job-3")
-    expect(requestedRoutes().slice(8)).toEqual([
+    expect(requestedRoutes().slice(10)).toEqual([
       `GET ${linkEndpoint}`, `GET ${edgeOutput.split("?")[0]}`, `GET ${relayOutput}`,
       `GET ${base}/translations/job-2/outputs/pdf`, `GET ${relayOutput}`,
       `GET ${base}/translations/job-3/outputs/pdf`, `GET ${edgeOutput.split("?")[0]}`,
     ])
   })
 
-  it("counts repeated failures for one output once and resets the streak on edge success", async () => {
-    for (const [id, status] of [["job-1", 403], ["job-1", 403], ["job-2", 200],
-      ["job-3", 403], ["job-4", 200]] as const) {
+  it("counts failed formats from one job once and resets the streak on edge success", async () => {
+    for (const [id, format, status] of [["job-1", "pdf", 403], ["job-1", "docx", 403], ["job-2", "pdf", 200],
+      ["job-3", "pdf", 403], ["job-4", "pdf", 200]] as const) {
       request.mockResolvedValueOnce(outputLink)
         .mockResolvedValueOnce({ ...output, status })
       if (status === 403) request.mockResolvedValueOnce(output)
-      await expect(api.downloadOutput(id, "pdf")).resolves.toEqual(new Uint8Array([1, 2]))
+      await expect(api.downloadOutput(id, format)).resolves.toEqual(new Uint8Array([1, 2]))
     }
     expect(requestedRoutes().filter((route) => route === `GET ${edgeOutput.split("?")[0]}`)).toHaveLength(5)
   })

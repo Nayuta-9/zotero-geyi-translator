@@ -485,7 +485,7 @@ async function tryEdgeUpload(
   key: string,
   file: UploadFile,
   report: UploadProgress,
-): Promise<boolean> {
+): Promise<"uploaded" | "unavailable" | "failed"> {
   let sessionGranted = false
   try {
     const session: EdgeUploadSession = await requestJSON("POST", `${uploadEndpoint}/edge`, {
@@ -505,15 +505,17 @@ async function tryEdgeUpload(
     await uploadEdgeChunks(session, file, report)
   } catch (error) {
     const initConflict = !sessionGranted && error instanceof ApiError && error.status === 409
-    if (initConflict && error.code !== "upload_already_complete") return false
-    if (!initConflict) {
+    if (initConflict) {
+      if (error.code === "edge_unavailable") return "unavailable"
+      if (error.code !== "upload_already_complete") return "failed"
+    } else {
       const fileKey = file.attachmentId ?? uploadEndpoint
       rememberEdgeFallback(JSON.stringify(["upload", fileKey]))
-      return false
+      return "failed"
     }
   }
   rememberEdgeSuccess()
-  return true
+  return "uploaded"
 }
 
 function isTransientRelayError(error: unknown): boolean {
@@ -949,10 +951,15 @@ export const api = {
       onUploadProgress?.(bytes)
     }
     const uploadEndpoint = `${base}/uploads/${encodeURIComponent(target.upload_id)}`
-    const uploadedAtEdge = target.edge && file.bytes.length > target.edge.upload_threshold_bytes &&
+    const edgeResult = target.edge && file.bytes.length > target.edge.upload_threshold_bytes &&
       !shouldSkipEdge() && await tryEdgeUpload(uploadEndpoint, key, file, reportProgress)
+    if (edgeResult === "failed") {
+      // The edge attempt may have outlasted the reservation or its signed URL.
+      target = await reserve()
+    }
+    const uploadedAtEdge = edgeResult === "uploaded"
     if (!uploadedAtEdge && target.relay && file.bytes.length > target.relay.upload_threshold_bytes) {
-      const relayUrl = `${uploadEndpoint}/relay`
+      const relayUrl = `${base}/uploads/${encodeURIComponent(target.upload_id)}/relay`
       if (!(await tryRelayUpload(relayUrl, key, file, reportProgress))) {
         // The backend refuses to create a job from a reservation whose relay
         // row was cancelled or failed, so the proxy fallback always starts
@@ -1029,7 +1036,7 @@ export const api = {
         rememberEdgeSuccess()
         return bytes
       } catch (error) {
-        rememberEdgeFallback(JSON.stringify(["download", jobId, format]))
+        rememberEdgeFallback(JSON.stringify(["download", jobId]))
         lastError = error
       }
     }
