@@ -34,6 +34,7 @@ export interface TrackedTask {
   completedAt?: string
   attachedAt?: string
   attachError?: string
+  paymentRequired?: boolean
   attachedOutputs: AttachedOutput[]
   noteItemKey?: string
   /** Result fields of the succeeded job; absent when the backend sent none. */

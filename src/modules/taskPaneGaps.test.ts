@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { config } from "../utils/config"
 import { registerTaskPane, unregisterTaskPane } from "./taskPane"
 import { saveTrackedTasks, type TrackedTask } from "./taskState"
 
@@ -22,7 +23,13 @@ class FakeNode {
   replaceChildren(): void {
     this.children = []
   }
-  addEventListener(): void {}
+  prepend(...nodes: FakeNode[]): void {
+    this.children.unshift(...nodes)
+  }
+  click?: () => void
+  addEventListener(event: string, listener: () => void): void {
+    if (event === "click") this.click = listener
+  }
   all(): FakeNode[] {
     return [this, ...this.children.flatMap((child) => child.all())]
   }
@@ -34,13 +41,16 @@ class FakeDocument {
   }
 }
 
+const launchURL = vi.fn()
 const prefs = new Map<string, string | number | boolean>()
 let render: (body: FakeNode) => void
 
 beforeEach(() => {
   prefs.clear()
+  launchURL.mockClear()
   vi.stubGlobal("Zotero", {
     locale: "en-US",
+    launchURL,
     Prefs: {
       get: (key: string) => prefs.get(key),
       set: (key: string, value: string | number | boolean) => prefs.set(key, value),
@@ -113,6 +123,16 @@ describe("task pane for an imported result", () => {
     expect(texts).toContain("Incomplete file: PDF.")
     expect(texts).toContain("These pages may contain untranslated content: 3, 7.")
   })
+})
+
+it("opens the attributed plans URL from the payment-blocked task", () => {
+  saveTrackedTasks([attached({ attachedAt: undefined, attachedOutputs: [], paymentRequired: true })])
+  const body = new FakeDocument().createElement("div")
+  render(body)
+  const upgrade = body.all().find((node) => node.tag === "button" && node.textContent === "Upgrade")
+  expect(upgrade?.click).toBeTypeOf("function")
+  upgrade?.click?.()
+  expect(launchURL).toHaveBeenCalledExactlyOnceWith(`${config.webBase}/billing?source=zotero_plugin`)
 })
 
 describe("copy for incomplete results", () => {
