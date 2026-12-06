@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { clearCredentials } from "../modules/auth"
 import { config } from "./config"
-import { api, type TranslateOptions } from "./api"
+import { api, isPaymentRequired, type TranslateOptions } from "./api"
 import { rememberEdgeSuccess, shouldSkipEdge } from "./edge-session"
 import { getString } from "./locale"
 
@@ -153,6 +153,22 @@ afterEach(() => {
 })
 
 describe("ordinary API errors", () => {
+  it.each(["xhr", "xmlhttp"])("recognizes a payment gate from Zotero's %s", async (field) => {
+    const code = "download_requires_payment"
+    const message = "Upgrade to download"
+    const response = reply({ detail: { code, message } }, 402)
+    request.mockRejectedValueOnce({ [field]: response }).mockRejectedValueOnce({ [field]: response })
+
+    await expect(api.listOutputs("job-1")).rejects.toMatchObject({ status: 402, code, message })
+    await expect(api.downloadOutput("job-1", "pdf")).rejects.toSatisfy(isPaymentRequired)
+    expect(clearCredentials).not.toHaveBeenCalled()
+  })
+
+  it("does not treat an unrelated 402 as a download payment gate", async () => {
+    request.mockRejectedValueOnce({ xhr: reply({ detail: { code: "other", message: "Other" } }, 402) })
+    await expect(api.listOutputs("job-1")).rejects.not.toSatisfy(isPaymentRequired)
+  })
+
   it.each([401, 403])("preserves the status-0 mapping for a thrown Zotero HTTP %i", async (status) => {
     const error = Object.assign(new Error(`HTTP ${status} from Zotero`), {
       xmlhttp: reply({ detail: { code: "backend_code", message: "Backend detail" } }, status),

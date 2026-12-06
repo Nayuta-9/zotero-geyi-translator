@@ -36,6 +36,12 @@ export class ApiError extends Error {
   }
 }
 
+const PAYMENT_REQUIRED_CODE = "download_requires_payment"
+
+export function isPaymentRequired(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.status === 402 && error.code === PAYMENT_REQUIRED_CODE
+}
+
 export interface AccountInfo {
   email: string
   credit_balance: number
@@ -236,6 +242,14 @@ async function requestJSON(
     }))
   } catch (e: any) {
     if (opts.singleAttempt && isUploadCancelled(e)) throw e
+    // Zotero's UnexpectedStatusException exposes the response as xmlhttp.
+    const paymentResponse: XMLHttpRequest | undefined = e?.xhr ?? e?.xmlhttp
+    if (paymentResponse?.status === 402) {
+      const { code, message } = parseErrorDetail(paymentResponse.responseText)
+      if (code === PAYMENT_REQUIRED_CODE) {
+        throw new ApiError(402, message || "HTTP 402", code)
+      }
+    }
     const exhr: XMLHttpRequest | undefined = e?.xhr
     if (exhr) {
       const { message } = parseErrorDetail(exhr.responseText)

@@ -43,7 +43,7 @@ const MAX_EMAIL_LENGTH = 254
 // zero-width characters, are removed from the email before it is shown.
 const INVISIBLE_CHARS_RE = /[\p{Cc}\p{Cf}]/gu
 
-const PLANS_URL = `${config.webBase}/billing?source=zotero_plugin`
+export const PLANS_URL = `${config.webBase}/billing?source=zotero_plugin`
 
 /** Why a browser sign-in ended without a key. */
 export type LoginFailureReason =

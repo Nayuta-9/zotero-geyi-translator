@@ -1,5 +1,6 @@
 import { config } from "../utils/config"
 import { getString } from "../utils/locale"
+import { PLANS_URL } from "./auth"
 import { describeResultGaps } from "./resultGaps"
 import { isActiveStatus, loadTrackedTasks, type TrackedTask } from "./taskState"
 
@@ -29,6 +30,7 @@ function statusLabel(task: TrackedTask): string {
   if (task.attachedAt) {
     return getString(task.gaps ? "task-status-attached-incomplete" : "task-status-attached")
   }
+  if (task.paymentRequired) return getString("task-payment-required")
   if (task.status === "succeeded" && task.attachError) {
     return getString("task-status-attach-failed")
   }
@@ -73,19 +75,26 @@ function renderTask(body: HTMLDivElement, task: TrackedTask): void {
     card.append(error)
   }
 
-  if (task.status === "failed" || task.status === "canceled" || task.attachError) {
+  if (task.paymentRequired || task.status === "failed" || task.status === "canceled" || task.attachError) {
     const actions = el(doc, "div")
     actions.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;"
 
-    const retry = el(doc, "button", getString("task-retry-other-pipeline"))
+    const retry = el(doc, "button", getString(task.paymentRequired ? "task-retry" : "task-retry-other-pipeline"))
     retry.type = "button"
     retry.addEventListener("click", () => void paneActions?.retry(task.jobId))
     actions.append(retry)
 
-    const report = el(doc, "button", getString("task-report"))
-    report.type = "button"
-    report.addEventListener("click", () => paneActions?.report(task.jobId))
-    actions.append(report)
+    if (task.paymentRequired) {
+      const upgrade = el(doc, "button", getString("task-upgrade"))
+      upgrade.type = "button"
+      upgrade.addEventListener("click", () => Zotero.launchURL(PLANS_URL))
+      actions.prepend(upgrade)
+    } else {
+      const report = el(doc, "button", getString("task-report"))
+      report.type = "button"
+      report.addEventListener("click", () => paneActions?.report(task.jobId))
+      actions.append(report)
+    }
     card.append(actions)
   }
 

@@ -2,9 +2,9 @@ import { config } from "../utils/config"
 import { getString } from "../utils/locale"
 import { getPref } from "../utils/prefs"
 import { logDebug } from "../utils/log"
-import { api, ApiError, type Job, type OutputItem, type TranslateOptions } from "../utils/api"
+import { api, ApiError, isPaymentRequired, type Job, type OutputItem, type TranslateOptions } from "../utils/api"
 import { accountLabel } from "./accountNotice"
-import { isLoggedIn, showLoginFailure, startLogin } from "./auth"
+import { isLoggedIn, PLANS_URL, showLoginFailure, startLogin } from "./auth"
 import { getGlossaries } from "./glossary"
 import { refreshTaskPane } from "./taskPane"
 import {
@@ -47,6 +47,7 @@ import {
 const MENU_ID = `${config.addonRef}-menu-translate`
 const POLL_INTERVAL_MS = 3000
 const finalizingJobs = new Set<string>()
+let paymentNoticeWindow: Window | undefined
 
 function ztk(): any {
   return (Zotero as any)[config.addonInstance]?.data.ztoolkit
@@ -529,6 +530,79 @@ function updateProgressWindow(pw: any, task: TrackedTask): void {
   }
 }
 
+function showPaymentRequiredNotice(): void {
+  if (paymentNoticeWindow && !paymentNoticeWindow.closed) return
+  try {
+    const toolkit = ztk()
+    if (!toolkit?.Dialog) return
+    const dialog = new toolkit.Dialog(1, 1)
+    let retrying = false
+    dialog.setDialogData({
+      unloadCallback: () => {
+        if (paymentNoticeWindow === dialog.window) paymentNoticeWindow = undefined
+      },
+    })
+    dialog.addCell(0, 0, {
+      tag: "p",
+      namespace: "html",
+      properties: { textContent: getString("task-payment-required") },
+      styles: { maxWidth: "460px", lineHeight: "1.5" },
+    })
+    dialog.addButton(getString("task-upgrade"), "geyi-payment-upgrade", {
+      noClose: true,
+      callback: () => Zotero.launchURL(PLANS_URL),
+    })
+    dialog.addButton(getString("task-retry"), "geyi-payment-retry", {
+      noClose: true,
+      callback: async () => {
+        if (retrying) return
+        retrying = true
+        let stillLocked = false
+        try {
+          for (const { jobId } of loadTrackedTasks().filter(isPaymentBlocked)) {
+            const task = getTrackedTask(jobId)
+            if (!task || !isPaymentBlocked(task)) continue
+            try {
+              await retryTrackedTask(jobId, () => {
+                stillLocked = true
+              })
+            } catch (error) {
+              Zotero.logError(error as Error)
+            }
+          }
+          if (stillLocked) {
+            const notice = dialog.window as Window
+            const win = notice.closed ? mainWindow() : notice
+            win?.alert(getString("task-payment-still-locked"))
+          }
+        } finally {
+          retrying = false
+        }
+      },
+    })
+    dialog.addButton(getString("task-close"), "geyi-payment-close")
+    dialog.open(config.addonName)
+    paymentNoticeWindow = dialog.window
+  } catch (error) {
+    logDebug(`payment notice failed: ${error}`)
+  }
+}
+
+function isPaymentBlocked(task: TrackedTask): boolean {
+  return task.status === "succeeded" && !task.attachedAt && task.paymentRequired === true
+}
+
+function closeResolvedPaymentNotice(): void {
+  if (!paymentNoticeWindow || loadTrackedTasks().some(isPaymentBlocked)) return
+  const notice = paymentNoticeWindow
+  paymentNoticeWindow = undefined
+  try {
+    if (!notice.closed) notice.close()
+  } catch (error) {
+    logDebug(`closing payment notice failed: ${error}`)
+  }
+}
+
 async function handleJob(job: Job, win?: Window, pw?: any): Promise<boolean> {
   const previous = getTrackedTask(job.id)
   const task = updateTrackedJob(job)
@@ -548,7 +622,9 @@ async function handleJob(job: Job, win?: Window, pw?: any): Promise<boolean> {
       // another call is finalizing, or that is already attached, is not
       // announced twice.
       const attached = await finalizeTrackedTask(job.id)
-      const gaps = getTrackedTask(job.id)?.gaps
+      const latest = getTrackedTask(job.id)
+      if (latest?.paymentRequired) return true
+      const gaps = latest?.gaps
       const done = gaps
         ? getString("notify-done-incomplete", { name: task.originalName })
         : getString("notify-done", { name: task.originalName })
@@ -785,7 +861,7 @@ async function createTaskNote(task: TrackedTask, source: Zotero.Item): Promise<s
 }
 
 /** Imports the outputs of a succeeded task; true when this call attached them. */
-async function finalizeTrackedTask(jobId: string): Promise<boolean> {
+async function finalizeTrackedTask(jobId: string, onPaymentDenied?: () => void): Promise<boolean> {
   if (finalizingJobs.has(jobId)) return false
   const initial = getTrackedTask(jobId)
   if (!initial || initial.attachedAt) return false
@@ -838,11 +914,34 @@ async function finalizeTrackedTask(jobId: string): Promise<boolean> {
     task = {
       ...task,
       attachError: undefined,
+      paymentRequired: undefined,
       attachedAt: new Date().toISOString(),
     }
     upsertTrackedTask(task)
     refreshTaskPane()
+    closeResolvedPaymentNotice()
     return true
+  } catch (error) {
+    const task = getTrackedTask(jobId)
+    if (isPaymentRequired(error)) {
+      if (task) {
+        upsertTrackedTask({ ...task, paymentRequired: true, attachError: undefined })
+        refreshTaskPane()
+        if (!task.paymentRequired && !onPaymentDenied) showPaymentRequiredNotice()
+        onPaymentDenied?.()
+      }
+      return false
+    }
+    if (task?.paymentRequired) {
+      upsertTrackedTask({
+        ...task,
+        paymentRequired: undefined,
+        attachError: (error as Error)?.message || String(error),
+      })
+      refreshTaskPane()
+      closeResolvedPaymentNotice()
+    }
+    throw error
   } finally {
     finalizingJobs.delete(jobId)
   }
@@ -850,13 +949,16 @@ async function finalizeTrackedTask(jobId: string): Promise<boolean> {
 
 // ── 失败操作 ─────────────────────────────────────────────────────────────────
 
-export async function retryTrackedTask(jobId: string): Promise<void> {
+export async function retryTrackedTask(
+  jobId: string,
+  onPaymentDenied = () => mainWindow()?.alert(getString("task-payment-still-locked")),
+): Promise<void> {
   const task = getTrackedTask(jobId)
   if (!task) return
   if (task.status === "succeeded" && !task.attachedAt) {
     // A manual re-import names the gaps of an incomplete result the same way
     // as an automatic one.
-    const attached = await finalizeTrackedTask(jobId)
+    const attached = await finalizeTrackedTask(jobId, onPaymentDenied)
     const gaps = getTrackedTask(jobId)?.gaps
     if (attached && gaps && getPref<boolean>("notifyOnComplete") !== false) {
       announceResult(

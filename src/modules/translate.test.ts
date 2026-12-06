@@ -142,7 +142,7 @@ describe("incomplete results are not imported silently", () => {
     )
     expect(okBranch).toContain("const attached = await finalizeTrackedTask(job.id)")
     expect(okBranch).toContain('if (attached && getPref<boolean>("notifyOnComplete") !== false)')
-    expect(SOURCE).toContain("async function finalizeTrackedTask(jobId: string): Promise<boolean>")
+    expect(SOURCE).toContain("async function finalizeTrackedTask(jobId: string, onPaymentDenied?: () => void): Promise<boolean>")
   })
 
   it("lists the gaps in a popup that shows even while Zotero has focus", () => {
@@ -171,7 +171,7 @@ describe("incomplete results are not imported silently", () => {
   it("names the gaps after a manual re-import as well", () => {
     const retry = SOURCE.slice(SOURCE.indexOf("export async function retryTrackedTask("))
     const reimport = retry.slice(0, retry.indexOf("return\n  }"))
-    expect(reimport).toContain("const attached = await finalizeTrackedTask(jobId)")
+    expect(reimport).toContain("const attached = await finalizeTrackedTask(jobId, onPaymentDenied)")
     expect(reimport).toContain(
       'if (attached && gaps && getPref<boolean>("notifyOnComplete") !== false)',
     )
